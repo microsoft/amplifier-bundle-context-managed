@@ -346,6 +346,25 @@ provider exception bodies are not copied to these events. `native_selection`
 records why native compaction was selected or why a non-native provider uses
 portable summaries.
 
+An optional host `context.summary_journal` callback can protect an uncounted
+foreground rebuild without changing measured transitions. Context advertises
+`context.summary_journal.version = 1`. It calls the asynchronous callback with
+`provider`, `summarizer`, eligible canonical boundary `through`, and a `policy`
+digest. No callback, or a `None` result, keeps existing behavior.
+
+The host may return `{through, reserve, confirm}` with asynchronous callbacks.
+The saved `through` must be a safe prefix no later than the current boundary.
+Before each actual summary completion, Context calls `reserve(report)`.
+The report contains zero-based `sequence`, `requestSha256` (the complete portable
+ChatRequest) and `optionsSha256` (provider call options). The host must also bind
+the selected provider's final model/options, source unit, current writer and Stop
+state. Returning `None` admits the call only after a durable reservation.
+Returning validated nonempty note text reuses a confirmed result without a model
+call. After output-limit and text validation, Context calls `confirm(report,
+text)` before advancing its piece. A callback error stops preparation.
+The host owns cross-worker limits and unknown-call fences. This callback does
+not install a target checkpoint or authorize a warm model transition.
+
 See [Boundary policy](../../docs/BOUNDARY_ENGINE.md) for current behavior. The
 [historical acceptance report](../../docs/COMPACTION_ACCEPTANCE.md) records the
 evaluated revisions and live limits, not universal production quality guarantees.
