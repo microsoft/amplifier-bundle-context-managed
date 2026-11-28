@@ -331,7 +331,8 @@ class BoundaryContextManager:
     def _project(self, messages, retain=(), carry=(), unknown=()):
         rows = [copy.deepcopy(row) for row in messages
                 if self._visible_reminder(row, retain, carry)]
-        return project_interrupted(rows, unknown)
+        from .polling import compact_polling
+        return project_interrupted(compact_polling(rows, retain), unknown)
 
     def _boundary(self, messages, retain, *, ceiling=None):
         return max(self._boundaries(messages, retain, ceiling=ceiling), default=0)
