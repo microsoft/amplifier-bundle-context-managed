@@ -35,13 +35,14 @@ def text_request_fits(request, fitter, provider):
 
 
 class PaidPrefix:
-    def __init__(self, task, provider, source_revision, current, writer_current):
+    def __init__(self, task, provider, source_revision, current, writer_current, *, waiting=False):
         self.task = task
         self.provider = provider
         self.source_revision = source_revision
         self.current = current
         self.writer_current = writer_current
-        self.allow_append = False
+        self.waiting = waiting
+        self.allow_append = waiting
         self.committed_checkpoint = None
 
     def begin(self, context, provider):

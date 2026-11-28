@@ -61,6 +61,19 @@ supersedes the task. Only validated results for the same source revision and
 selection can advance the checkpoint. Observers can distinguish these events
 using `context_work: settled_maintenance`.
 
+Long-running hosts can offer actual tool-wait intervals through
+`context.schedule_waiting_compaction(provider=..., count_view=..., retain_contents=...)`.
+This uses the same measured threshold and one-task limit, including when an
+active goal has no final turn boundary. Before a paid request starts, new input
+cancels speculative maintenance normally. Once dispatched, its outcome remains
+owned while foreground requests proceed: an unchanged canonical prefix can
+receive the completed checkpoint despite appended messages. History replacement,
+changed operations, provider selection, configuration or writer identity rejects
+publication. An invalidated paid request may settle solely to record its known
+outcome; it is never replayed. No foreground request waits for that operation,
+and explicit Stop or coordinator cleanup still cancels it. The ordinary
+settled-turn API above keeps its existing cancellation contract.
+
 When the full foreground history no longer fits, the selector leaves room for
 new steps and keeps the same earlier exchanges while the growing request fits.
 Settled maintenance uses at most one model generation. It prefers the selected
