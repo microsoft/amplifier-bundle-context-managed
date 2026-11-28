@@ -106,7 +106,8 @@ class BoundaryContextManager:
             return False
 
     async def add_message(self, message):
-        if self._paid_settled_prefix is None or not self._paid_settled_prefix.allow_append:
+        if (self._paid_settled_prefix is None or not self._paid_settled_prefix.allow_append
+                or self._is_cancelled and self._is_cancelled()):
             self.cancel_settled_compaction()
         self.messages.append(copy.deepcopy(message))
         self.revision += 1
@@ -129,7 +130,7 @@ class BoundaryContextManager:
             raise TypeError("History consumers must not return an awaitable")
 
     async def set_messages(self, messages):
-        self.cancel_settled_compaction()
+        self._cancel_obsolete_maintenance()
         self._continuation_ranges = ()
         replacement = copy.deepcopy(messages)
         self._checkpoint_prefix_digest.clear()
@@ -1532,7 +1533,7 @@ class BoundaryContextManager:
 
     async def _fit_ordinary(self, provider, token_budget, retain, fit, measurement=None, reason=None):
         """Optional compaction cannot own foreground admission. Exact fitting does."""
-        self.cancel_settled_compaction()
+        self._cancel_obsolete_maintenance()
         async with self.lock:
             revision, config, factory = self.revision, copy.deepcopy(self.config), self.factory
             operations = copy.deepcopy(self.active_operations()) if self.active_operations else None
@@ -1789,6 +1790,19 @@ class BoundaryContextManager:
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
 
+    def _cancel_obsolete_maintenance(self):
+        pending = self._paid_settled_prefix
+        if (pending is not None and pending.waiting
+                and pending.task is self._maintenance_task and not pending.task.done()
+                and not (self._is_cancelled and self._is_cancelled())):
+            # A paid waiting checkpoint does not block new input. Let its one
+            # dispatched request settle so its outcome remains known. Append-
+            # compatible history may use the result; replacements, operation
+            # changes and provider changes invalidate its publication guard.
+            # Explicit Stop/close still cancels through the unconditional API.
+            return
+        self.cancel_settled_compaction()
+
     def ordinary_settled_response(self, *, provider, retain_contents, input_tokens, output_tokens, prompt_characters):
         from .settled_maintenance import after_response
         return after_response(self, provider, retain_contents, input_tokens, output_tokens, prompt_characters)
@@ -1797,11 +1811,16 @@ class BoundaryContextManager:
         from .settled_maintenance import schedule
         return schedule(self, provider, count_view, retain_contents)
 
+    def schedule_waiting_compaction(self, *, provider, count_view, retain_contents):
+        """Use quiet tool waiting time without making paid work block new input."""
+        from .settled_maintenance import schedule
+        return schedule(self, provider, count_view, retain_contents, waiting=True)
+
     async def get_messages_for_request(self, token_budget=None, provider=None):
         return await self.get_messages_for_request_retaining(retain_contents=[], token_budget=token_budget, provider=provider)
 
     async def get_messages_for_request_retaining(self, *, retain_contents, provider=None, token_budget=None, hard_fit=False):
-        self.cancel_settled_compaction()
+        self._cancel_obsolete_maintenance()
         if self.config.get("foreground_continuation") and hard_fit:
             async def fit(fitter, retain):
                 return await fitter.get_messages_for_request_retaining(
@@ -1845,7 +1864,7 @@ class BoundaryContextManager:
         # a fit: the caller must still prove the exact replacement with a count.
         if reason not in (None, "provider_overflow"):
             raise ValueError("Unknown measured request preparation reason")
-        self.cancel_settled_compaction()
+        self._cancel_obsolete_maintenance()
         self._check_stop()
         # A host may consume an explicitly requested one-shot recovery here.
         # It owns intent/Stop/storage admission; absence does not change policy.
@@ -1961,6 +1980,7 @@ async def mount_boundary(coordinator, config):
     if config.get("foreground_continuation") and config.get("compaction_schedule") == "after_turn":
         coordinator.register_capability("context.ordinary_settled_response", context.ordinary_settled_response)
         coordinator.register_capability("context.schedule_settled_compaction", context.schedule_settled_compaction)
+        coordinator.register_capability("context.schedule_waiting_compaction", context.schedule_waiting_compaction)
         coordinator.register_capability("context.begin_settled_foreground", context.begin_settled_foreground)
         coordinator.register_capability("context.wait_for_settled_checkpoint", context.wait_for_settled_checkpoint)
         coordinator.register_capability("context.cancel_settled_compaction", context.cancel_settled_compaction)

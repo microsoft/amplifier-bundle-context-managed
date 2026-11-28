@@ -6,6 +6,7 @@ import logging
 
 from .errors import CompactionError
 from .measurement import RequestMeasurement, supports_native_for
+from .checkpoint import digest
 
 # These are the derived pieces exported or restored together. Canonical history,
 # operation state and the host's authority never move between contexts.
@@ -86,7 +87,8 @@ def after_response(context, provider, retain_contents, input_tokens, output_toke
     return settle
 
 
-def schedule(context, provider, count_view, retain_contents, *, anticipated_prompt_tokens=0, writer_current=None):
+def schedule(context, provider, count_view, retain_contents, *, anticipated_prompt_tokens=0,
+             writer_current=None, waiting=False):
     if (not context.requires_measured_foreground or not (context._maintenance_requested or anticipated_prompt_tokens)
             or context._maintenance_task is not None or context.lock.locked()
             or context._maintenance_revision == context.revision
@@ -99,6 +101,8 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
     operations = copy.deepcopy(context.active_operations()) if context.active_operations else None
     operations_current = context._operations_guard(operations)
     retain = tuple(retain_contents)
+    if waiting and writer_current is None:
+        writer_current = _writer_guard(context)
     context._maintenance_requested = False
     context._maintenance_revision = revision
 
@@ -138,9 +142,15 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
 
         async def pay(invoke, input_key):
             nonlocal paid
-            if anticipated_prompt_tokens:
+            if anticipated_prompt_tokens or waiting:
                 from .pending_foreground import PaidPrefix
-                paid = PaidPrefix(task, provider, worker._summary_progress["source_revision"], current, writer_current)
+                # Waiting maintenance also supports native checkpoints, which
+                # have no semantic summary-progress record. Bind the complete
+                # immutable snapshot: later appends are safe, replacements must
+                # never publish the old result.
+                source_revision = ({"messages": len(worker.messages), "sha256": digest(worker.messages)}
+                                   if waiting else worker._summary_progress["source_revision"])
+                paid = PaidPrefix(task, provider, source_revision, current, writer_current, waiting=waiting)
                 context._paid_settled_prefix = paid
             response = await context._paid_compaction(invoke, input_key)
             if paid is not None and paid.allow_append and not context._same_prefix(
