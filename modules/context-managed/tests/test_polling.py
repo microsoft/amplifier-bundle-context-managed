@@ -1,6 +1,8 @@
 import copy
 import json
 
+import pytest
+
 from amplifier_module_context_managed.polling import compact_polling
 
 
@@ -69,3 +71,17 @@ def test_unknown_media_and_conflicting_calls_are_not_removed():
     messages = poll("a") + poll("b")
     messages[0]["content"] = [{"type": "tool_use", "id": "a", "name": "bash", "input": {}}]
     assert compact_polling(messages) == messages
+
+
+@pytest.mark.asyncio
+async def test_ordinary_request_uses_compact_view_and_keeps_saved_history():
+    from amplifier_module_context_managed.boundary import BoundaryContextManager
+    context = BoundaryContextManager({"max_tokens": 1000000})
+    messages = [{"role": "user", "content": "Finish both delegates"}]
+    messages += poll("a") + poll("b")
+    messages += [{"role": "user", "content": "My new instruction must reach you"}]
+    await context.set_messages(messages)
+    view = await context.get_messages_for_request()
+    assert [r.get("tool_call_id") for r in view if r["role"] == "tool"] == ["b"]
+    assert any(r.get("content") == "My new instruction must reach you" for r in view)
+    assert await context.get_messages() == messages
