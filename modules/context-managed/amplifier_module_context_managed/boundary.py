@@ -548,11 +548,14 @@ class BoundaryContextManager:
         saved = self._summary_progress or self._restored_progress
         if saved and not saved["completed"]:
             saved = None
-        parts = summary_parts(public_messages(source), None if preflight_whole else limit, saved)
-        # JSON inside the source text keeps the author's rendering order. Bind
-        # the logical records and partition coordinates, not that incidental
-        # rendering. The outgoing request is unchanged with or without a host.
-        logical_source = digest(public_messages(source)) if journal else None
+        projected_source = public_messages(source)
+        if journal:
+            # Partition the same canonical rendering on every worker. The
+            # no-journal rendering remains unchanged.
+            projected_source = json.loads(json.dumps(
+                projected_source, sort_keys=True, ensure_ascii=False, allow_nan=False))
+        parts = summary_parts(projected_source, None if preflight_whole else limit, saved)
+        logical_source = digest(projected_source) if journal else None
         if saved:
             if not (parts is not None and saved["fingerprint"] == fingerprint
                     and list(saved["provider"]) == list(provider_identity)
@@ -644,6 +647,7 @@ class BoundaryContextManager:
                     options = {"request_options": {"auto_continue": False}} if "completion:auto_continue:v1" in capabilities else {}
                     if journal:
                         logical = {"source": logical_source, "segment": progress["segments"][0],
+                                   "piece": digest(fragment),
                                    "instructions": summary_prompt(SUMMARY_PROMPT, progress["config"]),
                                    "previous": progress["text"],
                                    "request": request.model_dump(mode="json", exclude={"messages"}),

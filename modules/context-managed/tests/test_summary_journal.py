@@ -91,7 +91,7 @@ async def test_only_validated_results_can_be_confirmed(ending, text):
 
 
 @pytest.mark.asyncio
-async def test_journal_changes_identity_not_rendered_model_text():
+async def test_journal_canonicalizes_text_only_when_registered():
     captures = []
     for enabled in (False, True):
         manager = await context()
@@ -103,4 +103,7 @@ async def test_journal_changes_identity_not_rendered_model_text():
         provider = SimpleNamespace(complete=AsyncMock(return_value=response()))
         await manager._prepare(provider, None, [])
         captures.append([call.args[0].model_dump() for call in provider.complete.call_args_list])
-    assert captures[0] == captures[1]
+    assert captures[0] != captures[1]  # Journal source is sorted before partition.
+    assert len(captures[0]) == len(captures[1])
+    assert [{k: v for k, v in request.items() if k != "messages"} for request in captures[0]] == [
+        {k: v for k, v in request.items() if k != "messages"} for request in captures[1]]
