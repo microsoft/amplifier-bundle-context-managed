@@ -41,7 +41,7 @@ async def test_cached_validated_piece_never_calls_provider_and_reservation_prece
     manager._host_capability = lambda name: open_journal if name == 'context.summary_journal' else None
     async def complete(request):
         assert order[-1][0] == 'reserve'
-        assert order[-1][1]['requestSha256'] == digest(request.model_dump(mode='json'))
+        assert order[-1][1]['requestSha256'] != digest(request.model_dump(mode='json'))
         order.append(('dispatch', None))
         return response()
     provider = SimpleNamespace(complete=AsyncMock(side_effect=complete))
@@ -68,3 +68,39 @@ async def test_failed_journal_acknowledgement_does_not_advance_piece(phase):
     assert provider.complete.await_count == int(phase == 'confirm')
     assert manager.summary is None
     assert not manager._summary_progress or manager._summary_progress['completed'] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ending,text', [('length', 'incomplete'), ('max_tokens', 'incomplete'),
+                                       ('incomplete', 'incomplete'), ('stop', '   ')])
+async def test_only_validated_results_can_be_confirmed(ending, text):
+    manager = await context()
+    confirm = AsyncMock()
+    async def reserve(report):
+        return None
+    manager._host_capability = lambda name: AsyncMock(return_value={
+        'through': 3, 'reserve': reserve, 'confirm': confirm}) if name == 'context.summary_journal' else None
+    result = response(text)
+    result.finish_reason = ending
+    provider = SimpleNamespace(complete=AsyncMock(return_value=result))
+    with pytest.raises(CompactionError) as error:
+        await manager._prepare(provider, None, [])
+    assert error.value.code == 'uncounted_rebuild_unknown'
+    assert provider.complete.await_count == 1
+    confirm.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_journal_changes_identity_not_rendered_model_text():
+    captures = []
+    for enabled in (False, True):
+        manager = await context()
+        async def reserve(report):
+            return None
+        manager._host_capability = lambda name: (
+            AsyncMock(return_value={'through': 3, 'reserve': reserve, 'confirm': AsyncMock()})
+            if enabled and name == 'context.summary_journal' else None)
+        provider = SimpleNamespace(complete=AsyncMock(return_value=response()))
+        await manager._prepare(provider, None, [])
+        captures.append([call.args[0].model_dump() for call in provider.complete.call_args_list])
+    assert captures[0] == captures[1]

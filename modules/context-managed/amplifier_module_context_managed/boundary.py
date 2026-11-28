@@ -548,6 +548,10 @@ class BoundaryContextManager:
         if saved and not saved["completed"]:
             saved = None
         parts = summary_parts(public_messages(source), None if preflight_whole else limit, saved)
+        # JSON inside the source text keeps the author's rendering order. Bind
+        # the logical records and partition coordinates, not that incidental
+        # rendering. The outgoing request is unchanged with or without a host.
+        logical_source = digest(public_messages(source)) if journal else None
         if saved:
             if not (parts is not None and saved["fingerprint"] == fingerprint
                     and list(saved["provider"]) == list(provider_identity)
@@ -605,7 +609,7 @@ class BoundaryContextManager:
         async def run():
             while pending:
                 check_source()
-                if stats["calls"] - calls_at_start >= max_calls:
+                if not journal and stats["calls"] - calls_at_start >= max_calls:
                     stats["work_limit_exhausted"] = True
                     stats["summary_work_disposition"] = "paused"
                     raise CompactionError("summary_work_paused",
@@ -638,7 +642,12 @@ class BoundaryContextManager:
                     # per-call control. Ordinary chat keeps its configured policy.
                     options = {"request_options": {"auto_continue": False}} if "completion:auto_continue:v1" in capabilities else {}
                     if journal:
-                        report = {"requestSha256": digest(request.model_dump(mode="json")),
+                        logical = {"source": logical_source, "segment": progress["segments"][0],
+                                   "instructions": summary_prompt(SUMMARY_PROMPT, progress["config"]),
+                                   "previous": progress["text"],
+                                   "request": request.model_dump(mode="json", exclude={"messages"}),
+                                   "options": options}
+                        report = {"requestSha256": digest(logical),
                                   "optionsSha256": digest(options), "sequence": sequence}
                         cached = await journal["reserve"](report)
                         check_source()
@@ -649,7 +658,14 @@ class BoundaryContextManager:
                     stats["calls"] += 1
                     stats["calls_this_pass"] = stats["calls"] - calls_at_start
                     progress["calls"] += 1
-                    return await self._paid_compaction(lambda: summarizer.complete(request, **options), input_key), None
+                    try:
+                        response = await self._paid_compaction(lambda: summarizer.complete(request, **options), input_key)
+                    except Exception as error:
+                        if journal:
+                            raise CompactionError("uncounted_rebuild_unknown",
+                                "A reserved summary call has no confirmed result.") from error
+                        raise
+                    return response, None
 
                 try:
                     response, text = await complete_fragment()
@@ -664,6 +680,8 @@ class BoundaryContextManager:
                     continue
                 add_usage(stats, getattr(response, "usage", None))
                 if getattr(response, "finish_reason", None) in {"length", "max_tokens", "incomplete"}:
+                    if journal:
+                        raise CompactionError("uncounted_rebuild_unknown", "The reserved call returned an incomplete note.")
                     message = "The summary exhausted its output allowance. No incomplete note was committed."
                     if request.max_output_tokens is not None:
                         message += " Increase summary_max_output_tokens to retry with a larger allowance."
@@ -672,6 +690,8 @@ class BoundaryContextManager:
                     text = "\n".join(block.text for block in response.content
                         if getattr(block, "type", None) == "text" and getattr(block, "text", None))
                 if not text.strip():
+                    if journal:
+                        raise CompactionError("uncounted_rebuild_unknown", "The reserved call returned no usable note.")
                     raise CompactionError("summary_empty", "The summarizer returned no continuation text. Check the model and summary output allowance before retrying.")
                 check_source()
                 if journal and response is not None:
