@@ -1,0 +1,31 @@
+name: Context module offline checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  context:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+      - name: Install the module and offline test dependencies
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python --only-binary amplifier-core \
+            amplifier-core==2.0.2 pytest pytest-asyncio -e modules/context-managed
+      - name: Run the module tests without provider credentials
+        env:
+          HOME: ${{ runner.temp }}/context-test-home
+        run: .venv/bin/python -m pytest modules/context-managed/tests -q --junitxml=context-tests.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: context-offline-results
+          path: context-tests.xml

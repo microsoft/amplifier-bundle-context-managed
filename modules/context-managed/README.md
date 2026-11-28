@@ -346,6 +346,41 @@ provider exception bodies are not copied to these events. `native_selection`
 records why native compaction was selected or why a non-native provider uses
 portable summaries.
 
+An optional host `context.summary_journal` callback can protect an uncounted
+foreground rebuild without changing measured transitions. Context advertises
+`context.summary_journal.version = 1`. It calls the asynchronous callback with
+`provider`, `summarizer`, eligible canonical boundary `through`, and a `policy`
+digest. No callback, or a `None` result, keeps existing behavior.
+
+The host may return `{through, reserve, confirm}` with asynchronous callbacks.
+The saved `through` must be a safe prefix no later than the current boundary.
+Before each actual summary completion, Context calls `reserve(report)`.
+The report contains zero-based `sequence`, `requestSha256`, and `optionsSha256`
+(provider call options). With a journal, public source objects are sorted before
+they are rendered and partitioned. The request hash always binds the digest of
+the exact piece text, plus source, coordinates, instructions, previous note and
+request fields/options. Equal reports cannot name different piece text.
+Journaled request text can differ from the old rendering. Without a journal it
+stays byte for byte as at main. The host must also bind
+the selected provider's final model/options, source unit, current writer and Stop
+state. Returning `None` admits the call only after a durable reservation.
+Returning validated nonempty note text reuses a confirmed result without a model
+call. After output-limit and text validation, Context calls `confirm(report,
+text)` before advancing its piece. A callback error stops preparation.
+The host owns message-scoped cross-worker limits and unknown-call fences.
+Only a new ordinary human message may renew spending or retry an unknown call;
+confirmed results are free reuse. This callback does
+not install a target checkpoint or authorize a warm model transition.
+With a journal, the module's own `summary_max_calls` bound is not applied.
+Unified applies the allowance in `uncounted_rebuild.py:reserve`, before reserving
+each new attempt. A reserved call refused by the service (for example, too large,
+bad credentials or a rate limit) is also recorded as unknown; no classification
+as definitely unsent is made. The module's own retry of a retryable failure is
+not used with a journal. Only the host can admit another attempt.
+
+This change alone does not remove the first failure of a model change in
+a long chat.
+
 See [Boundary policy](../../docs/BOUNDARY_ENGINE.md) for current behavior. The
 [historical acceptance report](../../docs/COMPACTION_ACCEPTANCE.md) records the
 evaluated revisions and live limits, not universal production quality guarantees.

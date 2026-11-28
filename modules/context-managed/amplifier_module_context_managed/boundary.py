@@ -512,7 +512,7 @@ class BoundaryContextManager:
                    max(256, RequestContext()._calculate_budget(None, summarizer) // 2))
 
     async def _summarize(self, summarizer, source, revision, stats, *, fingerprint, source_revision, identity,
-                         resolved_options=None, input_key=None, guard=None):
+                         resolved_options=None, input_key=None, guard=None, journal=None):
         """Prefer one measured request; commit only after the entire prefix."""
         from amplifier_core.llm_errors import ContextLengthError
 
@@ -548,7 +548,14 @@ class BoundaryContextManager:
         saved = self._summary_progress or self._restored_progress
         if saved and not saved["completed"]:
             saved = None
-        parts = summary_parts(public_messages(source), None if preflight_whole else limit, saved)
+        projected_source = public_messages(source)
+        if journal:
+            # Partition the same canonical rendering on every worker. The
+            # no-journal rendering remains unchanged.
+            projected_source = json.loads(json.dumps(
+                projected_source, sort_keys=True, ensure_ascii=False, allow_nan=False))
+        parts = summary_parts(projected_source, None if preflight_whole else limit, saved)
+        logical_source = digest(projected_source) if journal else None
         if saved:
             if not (parts is not None and saved["fingerprint"] == fingerprint
                     and list(saved["provider"]) == list(provider_identity)
@@ -606,7 +613,7 @@ class BoundaryContextManager:
         async def run():
             while pending:
                 check_source()
-                if stats["calls"] - calls_at_start >= max_calls:
+                if not journal and stats["calls"] - calls_at_start >= max_calls:
                     stats["work_limit_exhausted"] = True
                     stats["summary_work_disposition"] = "paused"
                     raise CompactionError("summary_work_paused",
@@ -615,8 +622,11 @@ class BoundaryContextManager:
                         "preparation under the caller's budget. Do not automatically retry.")
                 fragment = pending[0]
                 request = summary_request(SUMMARY_PROMPT, fragment, progress["text"], progress["config"])
+                sequence = progress["completed"]
+                report = None
 
                 async def complete_fragment():
+                    nonlocal report
                     fits, budget = await request_fits(summarizer, request,
                         output_reserve=resolved_config["summary_output_reserve"])
                     check_source()
@@ -629,19 +639,41 @@ class BoundaryContextManager:
                     if not fits or (len(fragment) > limit and
                                     (not preflight_whole or not counted)):
                         raise SummaryInputTooLarge("Continuation note and required instructions exceed summary input allowance")
-                    stats["calls"] += 1
-                    stats["calls_this_pass"] = stats["calls"] - calls_at_start
-                    progress["calls"] += 1
                     info = provider_info
                     capabilities = info.get("capabilities", []) if isinstance(info, dict) else getattr(info, "capabilities", [])
                     # This is an output-work bound, NEVER an elapsed deadline.
                     # Providers that auto-continue must expose and honor the
                     # per-call control. Ordinary chat keeps its configured policy.
                     options = {"request_options": {"auto_continue": False}} if "completion:auto_continue:v1" in capabilities else {}
-                    return await self._paid_compaction(lambda: summarizer.complete(request, **options), input_key)
+                    if journal:
+                        logical = {"source": logical_source, "segment": progress["segments"][0],
+                                   "piece": digest(fragment),
+                                   "instructions": summary_prompt(SUMMARY_PROMPT, progress["config"]),
+                                   "previous": progress["text"],
+                                   "request": request.model_dump(mode="json", exclude={"messages"}),
+                                   "options": options}
+                        report = {"requestSha256": digest(logical),
+                                  "optionsSha256": digest(options), "sequence": sequence}
+                        cached = await journal["reserve"](report)
+                        check_source()
+                        if cached is not None:
+                            if not isinstance(cached, str) or not cached.strip():
+                                raise CompactionError("recovery_candidate_invalid", "Invalid saved summary result.")
+                            return None, cached
+                    stats["calls"] += 1
+                    stats["calls_this_pass"] = stats["calls"] - calls_at_start
+                    progress["calls"] += 1
+                    try:
+                        response = await self._paid_compaction(lambda: summarizer.complete(request, **options), input_key)
+                    except Exception as error:
+                        if journal:
+                            raise CompactionError("uncounted_rebuild_unknown",
+                                "A reserved summary call has no confirmed result.") from error
+                        raise
+                    return response, None
 
                 try:
-                    response = await complete_fragment()
+                    response, text = await complete_fragment()
                 except SummaryInputTooLarge:
                     if len(fragment) < 512:
                         raise ContextLengthError("Continuation note and required instructions exceed summary input allowance")
@@ -653,15 +685,23 @@ class BoundaryContextManager:
                     continue
                 add_usage(stats, getattr(response, "usage", None))
                 if getattr(response, "finish_reason", None) in {"length", "max_tokens", "incomplete"}:
+                    if journal:
+                        raise CompactionError("uncounted_rebuild_unknown", "The reserved call returned an incomplete note.")
                     message = "The summary exhausted its output allowance. No incomplete note was committed."
                     if request.max_output_tokens is not None:
                         message += " Increase summary_max_output_tokens to retry with a larger allowance."
                     raise CompactionError("summary_output_limit", message)
-                text = "\n".join(block.text for block in response.content
-                    if getattr(block, "type", None) == "text" and getattr(block, "text", None))
+                if text is None:
+                    text = "\n".join(block.text for block in response.content
+                        if getattr(block, "type", None) == "text" and getattr(block, "text", None))
                 if not text.strip():
+                    if journal:
+                        raise CompactionError("uncounted_rebuild_unknown", "The reserved call returned no usable note.")
                     raise CompactionError("summary_empty", "The summarizer returned no continuation text. Check the model and summary output allowance before retrying.")
                 check_source()
+                if journal and response is not None:
+                    await journal["confirm"](report, text)
+                    check_source()
                 previous_text = progress["text"]
                 progress["text"] = text
                 pending.pop(0)
@@ -1081,6 +1121,7 @@ class BoundaryContextManager:
                     raise RuntimeError("Summary contract changed during compaction; stale summary was discarded")
 
             resolved_options = None
+            journal = None
             if not native_supported:
                 try:
                     resolved_options = await summary_config(summarizer, copy.deepcopy(self.config))
@@ -1097,6 +1138,20 @@ class BoundaryContextManager:
                 if revision != self.revision:
                     raise RuntimeError("History changed during request preparation")
                 check_summary_contract()
+                opener = self._host_capability("context.summary_journal") if self._host_capability else None
+                if (opener and measurement is None and not ordinary and not self._settled_maintenance
+                        and not self.summary and not recovery):
+                    journal = await opener(provider=provider, summarizer=summarizer, through=end,
+                        policy=digest([self.config, resolved_options[0], self._summary_source_limit(summarizer),
+                                       summary_prompt(SUMMARY_PROMPT, self.config), list(retain)]))
+                    check_summary_contract()
+                    if journal:
+                        pinned = journal["through"]
+                        if (type(pinned) is not int or not 0 < pinned <= end
+                                or self._boundary(messages, retain, ceiling=pinned) != pinned):
+                            raise CompactionError("recovery_retention_changed", "Saved summary boundary changed.")
+                        end = pinned
+                        covered_unknown = [call for call in unknown if call["source_message"] < end]
                 saved = self._summary_progress or self._restored_progress
                 saved_end = (saved or {}).get("source_revision", {}).get("messages")
                 if saved and saved.get("completed"):
@@ -1316,7 +1371,8 @@ class BoundaryContextManager:
                     semantic_source = messages[:end] if self.summary and isinstance(self.summary[1], dict) else source
                     return await self._summarize(summarizer, semantic_source, revision, stats,
                         fingerprint=fingerprint, source_revision=source_revision, identity=identity,
-                        resolved_options=resolved_options, input_key=input_key, guard=check_summary_contract)
+                        resolved_options=resolved_options, input_key=input_key, guard=check_summary_contract,
+                        journal=journal)
 
                 text = await prepare_note()
                 if revision != self.revision:
@@ -1884,6 +1940,7 @@ async def mount_boundary(coordinator, config):
         coordinator.register_capability("context.checkpoint.prepared_originals", context.prepared_originals)
         coordinator.register_capability("context.recovery.recover", context.recover_request)
         coordinator.register_capability("context.recovery.additional_call_allowance", lambda: 2)
+        coordinator.register_capability("context.summary_journal.version", 1)
         async def run_pending(**kwargs):
             callback = coordinator.get_capability("context.recovery.run_pending")
             return await callback(**kwargs) if callback else None
