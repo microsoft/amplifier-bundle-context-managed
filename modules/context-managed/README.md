@@ -61,6 +61,21 @@ supersedes the task. Only validated results for the same source revision and
 selection can advance the checkpoint. Observers can distinguish these events
 using `context_work: settled_maintenance`.
 
+For a durable mount, `context.checkpoint.status()` also returns an optional
+`maintenance` observation: the latest admission reason, one active attempt, and
+one completed attempt. It distinguishes counting, generation, publication and
+confirmed checkpoint storage, and retains finite token/budget numbers and
+allowlisted failure classifications. A rejected count can therefore be observed
+before any compaction event or paid request. Provider payloads, exception text,
+request identifiers and conversation content are excluded.
+
+These observations are process-local and are neither checkpoint contents nor
+scheduling authority. Reading them does not count tokens, dispatch a model,
+retry an operation, or alter Stop. `unconfirmedPaidWork: true` preserves the
+existing unknown-outcome condition; cancellation is not proof of rollback. A
+reported count is the callback's measurement, not a second admission decision.
+A host may expose the existing status capability through its passive controls.
+
 Long-running hosts can offer actual tool-wait intervals through
 `context.schedule_waiting_compaction(provider=..., count_view=..., retain_contents=...)`.
 This uses the same measured threshold and one-task limit, including when an

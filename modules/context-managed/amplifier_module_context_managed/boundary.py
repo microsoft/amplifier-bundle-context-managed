@@ -1955,7 +1955,8 @@ async def mount_boundary(coordinator, config):
         context.persist_checkpoint = lambda: (coordinator.get_capability("context.persist_checkpoint") or (lambda: None))()
         coordinator.register_capability("context.checkpoint.export", context.export_checkpoint)
         coordinator.register_capability("context.checkpoint.restore", context.restore_checkpoint)
-        coordinator.register_capability("context.checkpoint.status", lambda: copy.deepcopy(context.checkpoint_status))
+        from .maintenance_diagnostics import checkpoint_status
+        coordinator.register_capability("context.checkpoint.status", lambda: checkpoint_status(context))
         coordinator.register_capability("context.checkpoint.transition", context.classify_checkpoint_transition)
         coordinator.register_capability("context.checkpoint.prepared_originals", context.prepared_originals)
         coordinator.register_capability("context.recovery.recover", context.recover_request)

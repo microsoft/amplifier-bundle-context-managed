@@ -7,6 +7,7 @@ import logging
 from .errors import CompactionError
 from .measurement import RequestMeasurement, supports_native_for
 from .checkpoint import digest
+from .maintenance_diagnostics import Attempt, admission
 
 # These are the derived pieces exported or restored together. Canonical history,
 # operation state and the host's authority never move between contexts.
@@ -89,11 +90,16 @@ def after_response(context, provider, retain_contents, input_tokens, output_toke
 
 def schedule(context, provider, count_view, retain_contents, *, anticipated_prompt_tokens=0,
              writer_current=None, waiting=False):
-    if (not context.requires_measured_foreground or not (context._maintenance_requested or anticipated_prompt_tokens)
-            or context._maintenance_task is not None or context.lock.locked()
-            or context._maintenance_revision == context.revision
-            or context._ordinary_transition is not None or context._foreground_unconfirmed
-            or context._is_cancelled and context._is_cancelled()):
+    reason = ("unsupported" if not context.requires_measured_foreground else
+              "not_requested" if not (context._maintenance_requested or anticipated_prompt_tokens) else
+              "already_running" if context._maintenance_task is not None else
+              "context_locked" if context.lock.locked() else
+              "revision_already_attempted" if context._maintenance_revision == context.revision else
+              "transition_pending" if context._ordinary_transition is not None else
+              "unconfirmed_paid_work" if context._foreground_unconfirmed else
+              "stopped" if context._is_cancelled and context._is_cancelled() else None)
+    admission(context, reason, waiting)
+    if reason is not None:
         return False
     revision = context.revision
     config = copy.deepcopy(context.config)
@@ -112,6 +118,8 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
     checkpoint = copy.deepcopy(context._checkpoint_state())
     selected = getattr(provider, "default_model", None)
     paid = None
+    observation = Attempt(context, revision, waiting)
+    worker = None
 
     def current():
         source_current = context.revision == revision
@@ -127,7 +135,10 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                 and (context.checkpoint_identity is None or context.checkpoint_identity() == identity))
 
     async def maintain():
+        nonlocal worker
+        observation.phase("preparing")
         if not current():
+            observation.phase("superseded")
             return
         # Generation works on private state. A provider may finish even after
         # cancellation. Only a still-current snapshot can publish its result.
@@ -155,7 +166,11 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                 paid_source = source_revision if waiting else worker._summary_progress["source_revision"]
                 paid = PaidPrefix(task, provider, paid_source, current, writer_current, waiting=waiting)
                 context._paid_settled_prefix = paid
-            response = await context._paid_compaction(invoke, input_key)
+            async def observed_invoke():
+                observation.phase("generating")
+                observation.row["paidCalls"] += 1
+                return await invoke()
+            response = await context._paid_compaction(observed_invoke, input_key)
             if paid is not None and paid.allow_append and not context._same_prefix(
                     {"source_revision": paid.source_revision}, context.messages):
                 raise asyncio.CancelledError()
@@ -164,6 +179,7 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
         worker._paid_compaction = pay
 
         async def publish():
+            observation.phase("saving")
             async with context.lock:
                 if not current():
                     raise asyncio.CancelledError()
@@ -196,11 +212,15 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                         for name, value in previous.items():
                             setattr(context, name, value)
                     raise
+            observation.row["checkpointPublished"] = True
+            observation.row["checkpointSaved"] = context.persist_checkpoint is not None
+            observation.phase("preparing")
             return True
 
         worker.persist_checkpoint = publish
         try:
-            await worker._prepare(provider, None, retain, RequestMeasurement(count_view) if count_view else None,
+            await worker._prepare(provider, None, retain,
+                                  RequestMeasurement(lambda view: observation.count(count_view, view)) if count_view else None,
                                   ordinary=True, operations_guard=current,
                                   anticipated_prompt_tokens=anticipated_prompt_tokens)
         except CompactionError as error:
@@ -220,8 +240,15 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
         if context._maintenance_task is done:
             context._maintenance_task = None
             context._maintenance_waiting = False
-        if not done.cancelled() and (error := done.exception()) is not None:
-            # Exceptions can contain original inputs. Report only a safe type.
+        error = None if done.cancelled() else done.exception()
+        observation.finish("cancelled_or_superseded" if done.cancelled() or observation.row["phase"] == "superseded" else
+                           "failed" if error is not None else
+                           "saved" if observation.row["checkpointSaved"] else
+                           "installed" if observation.row["checkpointPublished"] else "no_checkpoint",
+                           error, worker.last_budget if worker is not None else None)
+        if error is not None:
+            # The bounded public diagnostic keeps the reason without exposing
+            # arbitrary exception text or making observer I/O own settlement.
             logging.getLogger(__name__).info("Settled compaction deferred (%s)", type(error).__name__)
 
     task = asyncio.create_task(maintain(), name="context-managed-settled-compaction")
