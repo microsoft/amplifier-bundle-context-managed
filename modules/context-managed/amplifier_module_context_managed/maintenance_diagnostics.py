@@ -55,7 +55,7 @@ def failure(error):
             category = diagnostic.get("category")
             if type(category) is str and category in _CATEGORIES:
                 result["category"] = category
-            status = diagnostic.get("status", diagnostic.get("status_code"))
+            status = diagnostic.get("httpStatus", diagnostic.get("status", diagnostic.get("status_code")))
             if type(status) is int and 100 <= status <= 599:
                 result["statusCode"] = status
             if type(diagnostic.get("retryable")) is bool:

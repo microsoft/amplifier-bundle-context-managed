@@ -35,8 +35,8 @@ async def count(view):
 async def test_count_failure_is_visible_before_any_paid_request_or_checkpoint():
     ctx, model, original = await prepared()
     error = RuntimeError("PRIVATE MESSAGE AND API KEY")
-    error.context_count_unavailable = True
-    error.count_failure = {"category": "request_error", "status": 400, "retryable": False,
+    error.context_count_unavailable = False
+    error.count_failure = {"category": "request_error", "httpStatus": 400, "retryable": False,
                            "request_id": "PRIVATE", "message": "PRIVATE"}
     failed_count = AsyncMock(side_effect=error)
     saved = []
