@@ -91,6 +91,7 @@ class BoundaryContextManager:
         self._paid_settled_prefix = None
         self._maintenance_revision = None
         self._maintenance_requested = False
+        self._maintenance_waiting = False
         self._continuation_ranges = ()
         self._continuation_selection = None
 
@@ -106,7 +107,8 @@ class BoundaryContextManager:
             return False
 
     async def add_message(self, message):
-        if (self._paid_settled_prefix is None or not self._paid_settled_prefix.allow_append
+        if (not self._maintenance_waiting
+                and (self._paid_settled_prefix is None or not self._paid_settled_prefix.allow_append)
                 or self._is_cancelled and self._is_cancelled()):
             self.cancel_settled_compaction()
         self.messages.append(copy.deepcopy(message))
@@ -1791,15 +1793,14 @@ class BoundaryContextManager:
             self._maintenance_task.cancel()
 
     def _cancel_obsolete_maintenance(self):
-        pending = self._paid_settled_prefix
-        if (pending is not None and pending.waiting
-                and pending.task is self._maintenance_task and not pending.task.done()
+        if (self._maintenance_waiting and self._maintenance_task is not None
+                and not self._maintenance_task.done()
                 and not (self._is_cancelled and self._is_cancelled())):
-            # A paid waiting checkpoint does not block new input. Let its one
-            # dispatched request settle so its outcome remains known. Append-
-            # compatible history may use the result; replacements, operation
-            # changes and provider changes invalidate its publication guard.
-            # Explicit Stop/close still cancels through the unconditional API.
+            # Preparation must survive append-compatible foreground work too:
+            # a succession of fast tool batches must not cancel every count
+            # before its one summary can start. The snapshot owner guards the
+            # prefix, provider, writer, operations and Stop before paying or
+            # publishing. New input never waits for this optional checkpoint.
             return
         self.cancel_settled_compaction()
 

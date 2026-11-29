@@ -107,15 +107,19 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
     context._maintenance_revision = revision
 
     history = context.messages
+    history_snapshot = list(history)
+    source_revision = {"messages": len(history), "sha256": digest(history)} if waiting else None
     checkpoint = copy.deepcopy(context._checkpoint_state())
     selected = getattr(provider, "default_model", None)
     paid = None
 
     def current():
         source_current = context.revision == revision
-        if paid is not None and paid.allow_append:
+        if waiting or paid is not None and paid.allow_append:
             source_current = (context.messages is history and context._checkpoint_state() == checkpoint
-                              and getattr(provider, "default_model", None) == selected)
+                              and getattr(provider, "default_model", None) == selected
+                              and (not waiting or context._same_prefix(
+                                  {"source_revision": source_revision}, context.messages)))
         return (source_current and (writer_current is None or writer_current()) and context.config == config
                 and context._ordinary_transition is None and not task.cancelling()
                 and context._maintenance_task is task and operations_current()
@@ -128,7 +132,7 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
         # Generation works on private state. A provider may finish even after
         # cancellation. Only a still-current snapshot can publish its result.
         worker = copy.copy(context)
-        worker.messages = list(context.messages)
+        worker.messages = list(history_snapshot)
         worker.config = config
         worker._settled_maintenance = True
         if context.hooks is not None:
@@ -148,9 +152,8 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                 # have no semantic summary-progress record. Bind the complete
                 # immutable snapshot: later appends are safe, replacements must
                 # never publish the old result.
-                source_revision = ({"messages": len(worker.messages), "sha256": digest(worker.messages)}
-                                   if waiting else worker._summary_progress["source_revision"])
-                paid = PaidPrefix(task, provider, source_revision, current, writer_current, waiting=waiting)
+                paid_source = source_revision if waiting else worker._summary_progress["source_revision"]
+                paid = PaidPrefix(task, provider, paid_source, current, writer_current, waiting=waiting)
                 context._paid_settled_prefix = paid
             response = await context._paid_compaction(invoke, input_key)
             if paid is not None and paid.allow_append and not context._same_prefix(
@@ -216,11 +219,13 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
             context._paid_settled_prefix = None
         if context._maintenance_task is done:
             context._maintenance_task = None
+            context._maintenance_waiting = False
         if not done.cancelled() and (error := done.exception()) is not None:
             # Exceptions can contain original inputs. Report only a safe type.
             logging.getLogger(__name__).info("Settled compaction deferred (%s)", type(error).__name__)
 
     task = asyncio.create_task(maintain(), name="context-managed-settled-compaction")
     context._maintenance_task = task
+    context._maintenance_waiting = waiting
     task.add_done_callback(finished)
     return True
