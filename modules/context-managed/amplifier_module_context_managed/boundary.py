@@ -1960,6 +1960,7 @@ async def mount_boundary(coordinator, config):
         coordinator.register_capability("context.checkpoint.transition", context.classify_checkpoint_transition)
         coordinator.register_capability("context.checkpoint.prepared_originals", context.prepared_originals)
         coordinator.register_capability("context.recovery.recover", context.recover_request)
+        coordinator.register_capability("context.recovery.bounded_native", lambda: 1)
         coordinator.register_capability("context.recovery.additional_call_allowance", lambda: 2)
         coordinator.register_capability("context.summary_journal.version", 1)
         async def run_pending(**kwargs):

@@ -485,6 +485,30 @@ authority leaves active state untouched. Storage may nevertheless have committed
 the host must reconcile its receipt before another attempt, not replay the write.
 Progress records bind retained canonical indices and are not accepted checkpoints.
 
+`context.recovery.bounded_native() == 1` advertises bounded same-model native
+recovery. After each saved batch, the complete ordinary request is counted at
+an installable boundary. A smaller prefix can be installed as soon as its actual
+count strictly reduces the baseline and its conservative estimate fits the
+unchanged effective policy limit. The unprocessed suffix stays verbatim. Exact
+confirmed fitting progress can be installed without another paid call; recovery
+does not insist on compacting the entire eligible history.
+
+For this route, optional `max_calls` is the remaining allowance (zero is valid),
+no greater than the configured positive `summary_max_calls` (default 16). Older
+callers that omit it get that finite per-invocation cap. A durable host must
+persist a single operation's allowance and reservations across restarts; the
+module does not infer a renewed allowance from progress or elapsed time.
+Before each paid call, optional `admit_call(report)` must return exactly `True`.
+The report contains `method: "native"`, `sourceCheckpointSha256: null`, selected
+`targetIdentity`, invocation-local `sequence`, exact `requestSha256`, and
+`maxOutputTokens`. The host reserves the call before acknowledging it. A saved
+piece's report includes the same `call` and `disposition: "completed"`; the host
+commits progress and completion together. An exception or cancellation between
+reservation and durable completion is not evidence of no effect and must not be
+replayed automatically. Exhaustion raises `summary_work_paused`, preserving the
+saved prefix and leaving active state unchanged. No elapsed-time deadline or
+additional-call authority is introduced.
+
 A host can register `context.recovery.run_pending` to consume an **explicit
 one-shot intent** at the beginning of a later independently authorized measured
 preparation. It receives the real `provider`, `retain_contents`, and `count_view`.

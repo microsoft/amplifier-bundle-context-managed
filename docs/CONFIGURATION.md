@@ -30,7 +30,7 @@ or writes a private transcript. See [Boundary policy](BOUNDARY_ENGINE.md) and
 | `summarization_model` | provider default | Model for portable summaries, not opaque native state. |
 | `summary_reasoning_effort` | `low` | Portable summary reasoning setting. |
 | `summary_max_source_chars` | automatic | Explicit cap for portable source fragments, including labels on split records; no authoritative count uses a conservative 512000-character cap, also bounded by provider context. Does not fragment native requests. |
-| `summary_max_calls` | 16 | Logical portable-call allowance per preparation pass, including failed calls. Cumulative calls across resumed progress are tracked separately; this is not a lifetime allowance for an unchanged prefix. Completed pieces can resume. |
+| `summary_max_calls` | 16 | Logical portable-call allowance per preparation pass, including failed calls. Also caps one explicit native recovery invocation; durable hosts must pass the persisted remaining allowance across resumes. Completed pieces can resume without being regenerated. |
 | `summary_retry_delay` | 60 seconds | Initial transient-failure cooldown with exponential backoff and bounded attempts. Not a generation deadline. |
 | `separate_summary_provider` | `false` | Require the host's `context.summary_provider` for portable notes. |
 | `durable_checkpoints` | `false` | Opt into host evidence preservation and checkpoint capabilities. Storage is host-owned. |
