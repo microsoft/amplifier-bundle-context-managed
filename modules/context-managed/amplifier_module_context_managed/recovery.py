@@ -278,6 +278,11 @@ async def recover_request(context, *, provider, count_view, identity, save_progr
     canonical prefix; appended current input remains outside that boundary.
     Returns the ordinary measured-view envelope plus bounded recovery evidence.
     Only an explicit host intent may invoke it during ordinary preparation.
+    Native recovery stops at the first installable, verified fitting prefix.
+    Optional admit_call reserves each paid call before dispatch; max_calls is
+    the host's remaining durable allowance, bounded by summary_max_calls. Older
+    callers receive that finite per-invocation cap. Unknown reservations and
+    cross-restart accounting remain host-owned, never inferred from progress.
     """
     if context._ordinary_transition is not None:
         raise CompactionError("summary_progress_incompatible",
@@ -292,9 +297,10 @@ async def recover_request(context, *, provider, count_view, identity, save_progr
             admit_call=admit_call, max_calls=max_calls, transition_source=transition_source,
             installed_candidate_sha256=installed_candidate_sha256,
             additional_call_allowance=additional_call_allowance)
-    if (admit_call is not None or max_calls is not None or installed_candidate_sha256 is not None
-            or additional_call_allowance is not None):
-        raise ValueError("Transition call admission requires source_checkpoint")
+    if installed_candidate_sha256 is not None or additional_call_allowance is not None:
+        raise ValueError("Transition installation reconciliation requires source_checkpoint")
+    if admit_call is not None and not callable(admit_call):
+        raise TypeError("admit_call must be callable")
 
     from .boundary import BoundaryContextManager
 
@@ -316,6 +322,12 @@ async def recover_request(context, *, provider, count_view, identity, save_progr
                 raise CompactionError("recovery_source_changed", "The explicitly authorized recovery prefix changed.")
             maximum = source_revision["messages"]
         config = copy.deepcopy(context.config)
+        configured = config.get("summary_max_calls", 16)
+        if type(configured) is not int or configured < 1:
+            raise ValueError("summary_max_calls must be a positive integer")
+        cap = configured if max_calls is None else max_calls
+        if type(cap) is not int or not 0 <= cap <= configured:
+            raise ValueError("max_calls must be an integer within summary_max_calls")
         configuration = context.checkpoint_configuration()
         identity_input, identity = identity, copy.deepcopy(identity)
         progress = copy.deepcopy(progress)
@@ -437,7 +449,11 @@ async def recover_request(context, *, provider, count_view, identity, save_progr
                     "metadata": {"ephemeral": True, "persisted": True, "source": "context-managed-operations"}})
             return fitter._strip_internal_metadata(rows)
 
+        count_calls = 0
+
         async def measure(rows):
+            nonlocal count_calls
+            count_calls += 1
             envelope = await _guarded(check, count_view, copy.deepcopy(rows))
             if not isinstance(envelope, dict) or not isinstance(envelope.get("dispatch"), ChatRequest):
                 raise TypeError("Recovery count_view must return an actual ChatRequest in dispatch")
@@ -454,31 +470,79 @@ async def recover_request(context, *, provider, count_view, identity, save_progr
         # Seed with freshly preserved references, never with a caller's stale refs.
         seed = staged.export_checkpoint(identity) if staged.summary else None
         start = staged.summary[0] if staged.summary else 0
-        expected_omissions = sorted(set(staged.summary_omitted_indices)
-            | {i for i in excluded if start <= i < end})
+        prior_omissions = set(staged.summary_omitted_indices)
+        installable = set(staged._boundaries(source, retain, ceiling=end)) | {end}
+        calls, last_call = 0, None
+
+        class BoundedProvider:
+            def __getattr__(self, name):
+                return getattr(provider, name)
+
+            async def request_budget(self, *args, **kwargs):
+                return await _guarded(check, provider.request_budget, *args, **kwargs)
+
+            async def compact_context(self, request):
+                nonlocal calls, last_call
+                check()
+                if calls >= cap:
+                    raise CompactionError("summary_work_paused", "The recovery call allowance is exhausted; saved progress is retained.")
+                report = {"method": "native", "sourceCheckpointSha256": None,
+                          "targetIdentity": {"provider": identity["provider"], "model": identity["model"]},
+                          "sequence": calls + 1,
+                          "requestSha256": digest(request.model_dump(mode="json")),
+                          "maxOutputTokens": request.max_output_tokens}
+                if admit_call is not None:
+                    accepted = await _guarded(check, admit_call, copy.deepcopy(report))
+                    if accepted is not True:
+                        raise CompactionError("recovery_call_unconfirmed", "The host did not reserve this exact recovery call.")
+                calls += 1
+                last_call = report
+                return await _guarded(check, provider.compact_context, request)
+
+        async def save(record, report):
+            await _guarded(check, save_progress, copy.deepcopy(record),
+                {**report, "call": copy.deepcopy(last_call), "disposition": "completed"})
+
+        def unchanged_request(envelope, measured_allowance):
+            request, decision = envelope["dispatch"], envelope["budget_decision"]
+            instructions = lambda item: [row.model_dump() for row in item.messages
+                                        if row.role in {"system", "developer"}]
+            if (template.model_dump(exclude={"messages"}) != request.model_dump(exclude={"messages"})
+                    or instructions(template) != instructions(request)
+                    or before_decision.get("max_output_tokens") != decision.get("max_output_tokens")
+                    or measured_limit(config, measured_allowance, fitter._calculate_budget(None, provider)) < limit):
+                raise CompactionError("recovery_request_changed", "Recovery verification changed the request envelope, output reservation or hard allowance.")
+
+        async def remainder_fits():
+            through = staged.summary[0]
+            # Auxiliary batches may cut at any settled exchange. Installation
+            # must also preserve the ordinary recent-history/retention boundary.
+            if through <= prior_end or through not in installable:
+                return False
+            measured, allowance, envelope = await measure(view(staged))
+            unchanged_request(envelope, allowance)
+            return measured < before and envelope["budget_decision"]["estimated_input_tokens"] <= limit
         from .native_budget import native_output_limit
         output = await _guarded(check, native_output_limit, provider, template.model, config, before_decision,
                                 fallback=template.max_output_tokens)
         compact_template = template.model_copy(update={"max_output_tokens": output})
-        record = await _guarded(check, recover_native, staged, provider, compact_template, identity,
-            save_progress=save_progress, target_bytes=target_bytes, progress=seed,
-            through_message=end, exclude_indices=excluded, guard=check)
+        record = await _guarded(check, recover_native, staged, BoundedProvider(), compact_template, identity,
+            save_progress=save, target_bytes=target_bytes, progress=seed,
+            through_message=end, exclude_indices=excluded, guard=check,
+            stop_when_fit=remainder_fits)
         # Restore the exact export against full originals on a disposable context.
         # Active restore would erase latches/progress even on rejection.
         validated = validate(record)
-        if (validated.summary[0] != end or validated.summary_omitted_indices != expected_omissions
+        through = validated.summary[0]
+        expected_omissions = sorted(prior_omissions | {i for i in excluded if start <= i < through})
+        if (not prior_end < through <= end or through not in installable
+                or validated.summary_omitted_indices != expected_omissions
                 or validated.export_checkpoint(identity) != record):
             raise CompactionError("native_checkpoint_invalid", "The candidate checkpoint did not round-trip exactly.")
         final_view = view(validated)
         after, final_limit, final_envelope = await _guarded(check, measure, final_view)
-        final_request, after_decision = final_envelope["dispatch"], final_envelope["budget_decision"]
-        instructions = lambda request: [row.model_dump() for row in request.messages
-                                        if row.role in {"system", "developer"}]
-        if (template.model_dump(exclude={"messages"}) != final_request.model_dump(exclude={"messages"})
-                or instructions(template) != instructions(final_request)
-                or before_decision.get("max_output_tokens") != after_decision.get("max_output_tokens")
-                or measured_limit(config, final_limit, fitter._calculate_budget(None, provider)) < limit):
-            raise CompactionError("recovery_request_changed", "Recovery verification changed the request envelope, output reservation or hard allowance.")
+        unchanged_request(final_envelope, final_limit)
+        after_decision = final_envelope["budget_decision"]
         if after >= before:
             raise CompactionError("native_no_reduction", "The recovered ordinary request did not strictly reduce the effective prior request.")
         # The authoritative count proves reduction; the conservative estimate
@@ -486,8 +550,8 @@ async def recover_request(context, *, provider, count_view, identity, save_progr
         if after_decision["estimated_input_tokens"] > limit:
             raise CompactionError("native_input_oversized", "The recovered ordinary request still exceeds its unchanged hard allowance.")
         verification = {"status": "verified", "before": before, "after": after,
-                        "limit": limit, "throughMessage": end, "sha256": record["sha256"]}
-        validated.checkpoint_status = {"status": "ready", "throughMessage": end, "originalsAvailable": True}
+                        "limit": limit, "throughMessage": through, "sha256": record["sha256"]}
+        validated.checkpoint_status = {"status": "ready", "throughMessage": through, "originalsAvailable": True}
         activation = {key: copy.deepcopy(getattr(validated, key)) for key in fields}
         final_snapshot = copy.deepcopy(final_envelope)
         acknowledged = await _guarded(check, install, copy.deepcopy(record), copy.deepcopy(verification))
@@ -504,7 +568,7 @@ async def recover_request(context, *, provider, count_view, identity, save_progr
         return {"base_view": final_view, "final_attempt": final_envelope,
                 "outcome": "recovered", "measured_before": before, "measured_after": after,
                 "policy_budget": limit, "trigger": limit, "target": limit,
-                "count_calls": 2, "transaction": None,
+                "count_calls": count_calls, "transaction": None,
                 "recovery": {**verification, "status": "installed"}}
     finally:
         context.lock.release()

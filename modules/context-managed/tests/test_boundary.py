@@ -281,3 +281,16 @@ def test_preserved_reminder_does_not_release_unresolved_tool_call_barrier():
         {"role": "tool", "tool_call_id": "pending", "content": '{"status":"queued","job_id":"job"}'},
         {"role": "user", "content": "Required policy", "metadata": {"ephemeral": True, "persisted": True}}]
     assert context._boundary(messages, ["Required policy"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_durable_mount_advertises_bounded_native_recovery_version():
+    from amplifier_module_context_managed.boundary import mount_boundary
+    capabilities = {}
+    coordinator = SimpleNamespace(mount=AsyncMock(), hooks=None,
+        get_capability=capabilities.get,
+        register_capability=lambda name, value: capabilities.__setitem__(name, value),
+        register_contributor=lambda *args: None)
+    await mount_boundary(coordinator, {"durable_checkpoints": True})
+    assert capabilities["context.recovery.bounded_native"]() == 1
+    assert callable(capabilities["context.recovery.recover"])

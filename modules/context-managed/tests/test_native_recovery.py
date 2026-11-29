@@ -568,7 +568,7 @@ def request_recovery_fixture(*, prior=True, rows=None):
     state = SimpleNamespace(
         ctx=ctx, provider=provider, before=request_recovery_state(ctx),
         window=request_recovery_window(), views=[], envelopes=[], saved=[], installed=[],
-        measurement_failure=None, change_contract=None, invalidated=False,
+        measurement_failure=None, change_contract=None, invalidated=False, allow_partial=False,
         effects={"write-1": 1},
     )
     state.checkpoint_before = copy.deepcopy(ctx.export_checkpoint(IDENTITY))
@@ -596,6 +596,12 @@ def request_recovery_fixture(*, prior=True, rows=None):
         if candidate and state.change_contract == "options":
             request = request.model_copy(update={"max_output_tokens": 74})
         decision = await provider.request_budget(request)
+        # These existing scenarios qualify the final-window and adjacent-step
+        # contracts. Their intermediate ordinary request remains over budget;
+        # bounded-recovery scenarios below explicitly permit a fitting prefix.
+        if (not state.allow_partial and state.saved
+                and state.saved[-1][0]["summary"]["throughMessage"] < state.end):
+            decision["estimated_input_tokens"] = max(REQUEST_LIMIT + 1, decision["estimated_input_tokens"])
         if state.measurement_failure == ("after" if candidate else "before"):
             decision.pop("measurement")
         if candidate and state.change_contract == "allowance":
@@ -1250,6 +1256,7 @@ async def test_explicit_recovery_authorized_prefix_keeps_appended_evidence_outsi
             row["content"] = row["content"][:40]
     state = request_recovery_fixture(prior=False, rows=rows)
     source_revision = {"messages": 4, "sha256": digest(state.ctx.messages[:4])}
+    state.allow_partial = True
     if fits:
         result = await run_request_recovery(state, source_revision=source_revision)
         assert result["recovery"]["throughMessage"] == 4
@@ -1365,4 +1372,174 @@ async def test_explicit_recovery_rejects_final_envelope_mutation_during_install(
     with pytest.raises(CompactionError, match="recovery_request_changed"):
         await run_request_recovery(state)
     state.install.assert_awaited_once()  # Storage may have committed: not rollback.
+    assert_request_recovery_unchanged(state)
+
+
+@pytest.mark.asyncio
+async def test_bounded_native_recovery_installs_first_fitting_safe_prefix():
+    state, carried = omitted_input_fixture()
+    state.allow_partial = True
+    admitted = []
+
+    async def admit(report):
+        assert not state.installed
+        assert len(state.saved) == len(admitted)
+        admitted.append(copy.deepcopy(report))
+        return True
+
+    result = await run_request_recovery(state, admit_call=admit, max_calls=1)
+    through = result["recovery"]["throughMessage"]
+    assert through == 3 < state.end == 5
+    assert state.provider.compact_context.await_count == len(admitted) == 1
+    record, saved = state.saved[0]
+    request = state.provider.compact_context.await_args.args[0]
+    assert admitted == [{"method": "native", "sourceCheckpointSha256": None,
+                         "targetIdentity": IDENTITY, "sequence": 1,
+                         "requestSha256": digest(request.model_dump(mode="json")),
+                         "maxOutputTokens": request.max_output_tokens}]
+    assert saved["call"] == admitted[0] and saved["disposition"] == "completed"
+    assert record["sourceRevision"] == {"messages": through,
+                                       "sha256": digest(state.ctx.messages[:through])}
+    assert state.ctx.summary_omitted_indices == [0]
+    assert result["base_view"].count(carried) == 1
+    for row in state.ctx.messages[through:]:
+        assert row in result["base_view"]
+    assert result["measured_before"] > result["measured_after"]
+    assert result["final_attempt"]["budget_decision"]["estimated_input_tokens"] <= REQUEST_LIMIT
+    assert result["count_calls"] == len(state.views)
+    assert_request_recovery_no_replay(state)
+
+
+@pytest.mark.asyncio
+async def test_bounded_native_recovery_installs_confirmed_fitting_progress_without_new_call():
+    first, _ = omitted_input_fixture()
+    first.allow_partial = True
+    await run_request_recovery(first, max_calls=1)
+    record = first.saved[0][0]
+    resumed, _ = omitted_input_fixture()
+    resumed.allow_partial = True
+    admit = AsyncMock(side_effect=AssertionError("Completed progress is already paid"))
+    result = await run_request_recovery(resumed, progress=record, max_calls=0, admit_call=admit)
+    assert result["recovery"]["throughMessage"] == 3 < resumed.end
+    assert resumed.ctx.summary == first.ctx.summary
+    resumed.provider.compact_context.assert_not_called()
+    resumed.save.assert_not_called()
+    admit.assert_not_called()
+    resumed.install.assert_awaited_once()
+    assert_request_recovery_no_replay(resumed)
+
+
+@pytest.mark.asyncio
+async def test_bounded_native_recovery_preserves_cap_and_progress_across_host_resume():
+    state = request_recovery_fixture()
+    admit = AsyncMock(return_value=True)
+    with pytest.raises(CompactionError, match="summary_work_paused"):
+        await run_request_recovery(state, max_calls=1, admit_call=admit)
+    assert state.provider.compact_context.await_count == admit.await_count == 1
+    assert len(state.saved) == 1 and state.saved[0][0]["summary"]["throughMessage"] == 4
+    assert state.saved[0][1]["call"] == admit.await_args.args[0]
+    state.install.assert_not_called()
+    assert_request_recovery_unchanged(state)
+    progress = state.saved[0][0]
+
+    exhausted = request_recovery_fixture()
+    no_reservation = AsyncMock(side_effect=AssertionError("No allowance left"))
+    with pytest.raises(CompactionError, match="summary_work_paused"):
+        await run_request_recovery(exhausted, progress=progress, max_calls=0,
+                                   admit_call=no_reservation)
+    no_reservation.assert_not_called()
+    exhausted.provider.compact_context.assert_not_called()
+    assert_request_recovery_unchanged(exhausted)
+
+    # A host may supply a remaining allowance from the original durable cap.
+    # Resume the exact saved prefix, never compact its completed source again.
+    resumed = request_recovery_fixture()
+    result = await run_request_recovery(resumed, progress=progress, max_calls=2,
+                                       admit_call=AsyncMock(return_value=True))
+    assert result["recovery"]["throughMessage"] == 6
+    assert resumed.provider.compact_context.await_count == 2
+    for call in resumed.provider.compact_context.await_args_list:
+        assert all(row.content != resumed.ctx.messages[3]["content"] for row in call.args[0].messages)
+    assert_request_recovery_no_replay(resumed)
+
+
+@pytest.mark.asyncio
+async def test_bounded_native_recovery_legacy_caller_uses_configured_finite_cap():
+    state = request_recovery_fixture()
+    state.ctx.config["summary_max_calls"] = 1
+    state.before = request_recovery_state(state.ctx)
+    state.checkpoint_before = state.ctx.export_checkpoint(IDENTITY)
+    with pytest.raises(CompactionError, match="summary_work_paused"):
+        await run_request_recovery(state)
+    assert state.provider.compact_context.await_count == 1
+    assert len(state.saved) == 1
+    assert_request_recovery_unchanged(state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [False, None, "true"])
+async def test_bounded_native_recovery_requires_exact_reservation_ack(accepted):
+    state = request_recovery_fixture()
+    with pytest.raises(CompactionError, match="recovery_call_unconfirmed"):
+        await run_request_recovery(state, admit_call=AsyncMock(return_value=accepted))
+    state.provider.compact_context.assert_not_called()
+    state.save.assert_not_called()
+    state.install.assert_not_called()
+    assert_request_recovery_unchanged(state)
+
+
+@pytest.mark.asyncio
+async def test_bounded_native_recovery_stop_after_reservation_never_calls_provider():
+    state = request_recovery_fixture()
+    admitted = []
+
+    def admit(report):
+        admitted.append(report)
+        state.invalidated = True
+        return True
+
+    with pytest.raises(RuntimeError, match="Captured request contract changed"):
+        await run_request_recovery(state, admit_call=admit)
+    assert len(admitted) == 1  # The host must reconcile this reservation.
+    state.provider.compact_context.assert_not_called()
+    state.save.assert_not_called()
+    state.install.assert_not_called()
+    assert_request_recovery_unchanged(state)
+
+
+@pytest.mark.asyncio
+async def test_bounded_native_recovery_cancelled_call_has_no_completed_disposition():
+    state = request_recovery_fixture()
+    state.provider.compact_context.side_effect = asyncio.CancelledError("Stop")
+    admitted = AsyncMock(return_value=True)
+    with pytest.raises(asyncio.CancelledError):
+        await run_request_recovery(state, admit_call=admitted, max_calls=1)
+    assert admitted.await_count == state.provider.compact_context.await_count == 1
+    state.save.assert_not_called()
+    state.install.assert_not_called()
+    assert_request_recovery_unchanged(state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [-1, True, 17, 1.0])
+async def test_bounded_native_recovery_rejects_invalid_allowance_before_callbacks(cap):
+    state = request_recovery_fixture()
+    with pytest.raises(ValueError, match="max_calls"):
+        await run_request_recovery(state, max_calls=cap)
+    state.ctx.preserve_evidence.assert_not_called()
+    state.provider.request_budget.assert_not_called()
+    state.provider.compact_context.assert_not_called()
+    assert_request_recovery_unchanged(state)
+
+
+@pytest.mark.asyncio
+async def test_bounded_native_recovery_checks_unchanged_contract_before_early_install():
+    state, _ = omitted_input_fixture()
+    state.allow_partial = True
+    state.change_contract = "options"
+    with pytest.raises(CompactionError, match="recovery_request_changed"):
+        await run_request_recovery(state, max_calls=1)
+    assert state.provider.compact_context.await_count == 1
+    assert len(state.saved) == 1
+    state.install.assert_not_called()
     assert_request_recovery_unchanged(state)
