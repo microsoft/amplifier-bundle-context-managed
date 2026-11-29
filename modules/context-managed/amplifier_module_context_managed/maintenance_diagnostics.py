@@ -1,5 +1,6 @@
 """Finite, in-memory observations; never scheduling or persistence authority."""
 import copy
+from uuid import UUID
 
 from .errors import CompactionError
 
@@ -17,6 +18,15 @@ _BUDGETS = {"semantic_input_tokens", "semantic_policy_budget", "semantic_trigger
 
 def _number(value):
     return type(value) in (int, float) and 0 <= value <= 2**53 - 1
+
+
+def _count_id(value):
+    if type(value) is not str or len(value) != 36:
+        return None
+    try:
+        return value if str(UUID(value)) == value else None
+    except ValueError:
+        return None
 
 
 def _state(context):
@@ -60,6 +70,8 @@ def failure(error):
                 result["statusCode"] = status
             if type(diagnostic.get("retryable")) is bool:
                 result["retryable"] = diagnostic["retryable"]
+            if identity := _count_id(diagnostic.get("count_id")):
+                result["countId"] = identity
         return result
     if isinstance(error, CompactionError):
         code = attributes.get("code")
@@ -92,6 +104,8 @@ class Attempt:
             measured = decision.get("measurement")
             if type(measured) is dict and _number(measured.get("input_tokens")):
                 fields["measured_input_tokens"] = measured["input_tokens"]
+            if type(measured) is dict and (identity := _count_id(measured.get("count_id"))):
+                fields["countId"] = identity
             self.row["reportedCount"] = fields
         self.phase("preparing")
         return result

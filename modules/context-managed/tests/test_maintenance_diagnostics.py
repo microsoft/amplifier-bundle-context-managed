@@ -14,6 +14,8 @@ from .test_autonomous_compaction import provider
 from .test_ordinary_settled_fitting import exchange, manager
 from .test_settled_foreground import attempt
 
+COUNT_ID = "f17d2b46-86b0-46f9-8edc-cb1f0ce2c19f"
+
 
 async def prepared():
     rows = [{"role": "user", "content": "Original objective; preserve Stop."}]
@@ -37,7 +39,7 @@ async def test_count_failure_is_visible_before_any_paid_request_or_checkpoint():
     error = RuntimeError("PRIVATE MESSAGE AND API KEY")
     error.context_count_unavailable = False
     error.count_failure = {"category": "request_error", "httpStatus": 400, "retryable": False,
-                           "request_id": "PRIVATE", "message": "PRIVATE"}
+                           "count_id": COUNT_ID, "request_id": "PRIVATE", "message": "PRIVATE"}
     failed_count = AsyncMock(side_effect=error)
     saved = []
     ctx.persist_checkpoint = lambda: saved.append(True)
@@ -47,7 +49,8 @@ async def test_count_failure_is_visible_before_any_paid_request_or_checkpoint():
     assert results == [error]
     record = checkpoint_status(ctx)["maintenance"]["lastAttempt"]
     assert record["phase"] == "counting" and record["outcome"] == "failed"
-    assert record["failure"] == {"kind": "count_unavailable", "category": "request_error", "statusCode": 400, "retryable": False}
+    assert record["failure"] == {"kind": "count_unavailable", "category": "request_error", "statusCode": 400,
+                                 "retryable": False, "countId": COUNT_ID}
     assert record["countCalls"] == 1 and record["paidCalls"] == 0
     assert not record["checkpointSaved"] and not record["unconfirmedPaidWork"]
     assert "PRIVATE" not in json.dumps(record)
@@ -162,3 +165,49 @@ def test_untrusted_error_attributes_and_numbers_cannot_escape_finite_observation
         "semantic_policy_budget": float("inf"), "semantic_trigger": True,
         "source_messages": 999, "provider_raw": "SECRET"})
     assert checkpoint_status(ctx)["maintenance"]["lastAttempt"]["budget"] == {"source_messages": 999}
+
+
+@pytest.mark.asyncio
+async def test_success_and_later_failure_keep_distinct_provider_count_ids_without_replay():
+    ctx = SimpleNamespace(revision=4, checkpoint_status={}, _foreground_unconfirmed=False)
+    observation = Attempt(ctx, 4, True)
+    decision = attempt([], 123)
+    decision["budget_decision"]["measurement"]["count_id"] = COUNT_ID
+    successful = AsyncMock(return_value=decision)
+    assert await observation.count(successful, []) is decision
+    successful.assert_awaited_once_with([])
+    active = checkpoint_status(ctx)["maintenance"]["active"]
+    assert active["reportedCount"]["countId"] == COUNT_ID
+    assert active["reportedCount"]["measured_input_tokens"] == 123
+    error = RuntimeError("PRIVATE")
+    failed_id = "0549909e-f3d0-45a6-9269-afba13c603fd"
+    error.count_failure = {"count_id": failed_id, "httpStatus": 400}
+    failed = AsyncMock(side_effect=error)
+    with pytest.raises(RuntimeError) as raised:
+        await observation.count(failed, [])
+    assert raised.value is error
+    observation.finish("failed", error=error)
+    record = checkpoint_status(ctx)["maintenance"]["lastAttempt"]
+    assert record["reportedCount"]["countId"] == COUNT_ID
+    assert record["failure"]["countId"] == failed_id
+    assert record["countCalls"] == 2 and record["paidCalls"] == 0
+    failed.assert_awaited_once_with([])
+    assert decision["budget_decision"]["measurement"]["count_id"] == COUNT_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [None, True, [], "private", COUNT_ID.upper(),
+    COUNT_ID.replace("-", ""), "{" + COUNT_ID + "}", COUNT_ID + "\n", "x" * 100000],
+    ids=["missing", "boolean", "list", "prose", "uppercase", "compact", "braces", "newline", "oversized"])
+async def test_only_canonical_finite_count_ids_survive_failure_and_success(identity):
+    error = RuntimeError("PRIVATE")
+    error.count_failure = {"count_id": identity}
+    assert failure(error) == {"kind": "count_unavailable"}
+    ctx = SimpleNamespace(revision=4, checkpoint_status={}, _foreground_unconfirmed=False)
+    observation = Attempt(ctx, 4, False)
+    decision = attempt([], 123)
+    decision["budget_decision"]["measurement"]["count_id"] = identity
+    callback = AsyncMock(return_value=decision)
+    assert await observation.count(callback, []) is decision
+    assert "countId" not in checkpoint_status(ctx)["maintenance"]["active"]["reportedCount"]
+    callback.assert_awaited_once()

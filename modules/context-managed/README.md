@@ -66,8 +66,14 @@ For a durable mount, `context.checkpoint.status()` also returns an optional
 one completed attempt. It distinguishes counting, generation, publication and
 confirmed checkpoint storage, and retains finite token/budget numbers and
 allowlisted failure classifications. A rejected count can therefore be observed
-before any compaction event or paid request. Provider payloads, exception text,
-request identifiers and conversation content are excluded.
+before any compaction event or paid request. A provider's canonical UUID
+`count_id` becomes `failure.countId` on failure or `reportedCount.countId` after a
+successful count. This correlates the existing count attempt with its provider
+observation; it is not execution authority or proof of the cause of a rejection.
+Arbitrary request identifiers, provider payloads, exception text and conversation
+content are excluded. No identifier is invented when the provider omits one.
+While a count is pending, a retained `reportedCount` still describes the previous
+completed count, not the pending one.
 
 These observations are process-local and are neither checkpoint contents nor
 scheduling authority. Reading them does not count tokens, dispatch a model,
