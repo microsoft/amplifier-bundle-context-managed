@@ -523,8 +523,12 @@ class BoundaryContextManager:
         # One source character per token is deliberately conservative; an
         # authoritative overflow below causes further splitting, never replay.
         limit = self._summary_source_limit(summarizer)
-        max_calls = int(self.config.get("summary_max_calls", 16))
-        if limit < 256 or max_calls < 1:
+        # Ordinary portable preparation consumes a finite source prefix. Only
+        # an explicit caller limit pauses that work; journal reservations still
+        # own their existing budget (the default here is informational there).
+        max_calls = (int(self.config["summary_max_calls"])
+                     if "summary_max_calls" in self.config else (16 if journal else None))
+        if limit < 256 or (max_calls is not None and max_calls < 1):
             raise ValueError("Summary source limit and call limit must be positive")
         # A character cap caused million-token providers to summarize fitting
         # histories in several serial calls. Preflight the whole actual request
@@ -616,7 +620,7 @@ class BoundaryContextManager:
         async def run():
             while pending:
                 check_source()
-                if not journal and stats["calls"] - calls_at_start >= max_calls:
+                if not journal and max_calls is not None and stats["calls"] - calls_at_start >= max_calls:
                     stats["work_limit_exhausted"] = True
                     stats["summary_work_disposition"] = "paused"
                     raise CompactionError("summary_work_paused",
