@@ -33,8 +33,8 @@ async def append_tail(manager):
 
 
 @pytest.mark.asyncio
-async def test_default_sixteen_is_a_nonretryable_pause_not_a_provider_failure():
-    manager = await large_context()
+async def test_explicit_sixteen_is_a_nonretryable_pause_not_a_provider_failure():
+    manager = await large_context(summary_max_calls=16)
     provider = model()
     saved = []
     manager.persist_checkpoint = lambda: saved.append(copy.deepcopy(manager.export_checkpoint(IDENTITY)))
@@ -210,7 +210,7 @@ class CountedFragments:
 
 @pytest.mark.asyncio
 async def test_lazy_unequal_ancestors_pause_at_sixteen_and_restore_exact_coverage():
-    manager = await large_context(summary_max_output_tokens=32768, summary_target_tokens=1500)
+    manager = await large_context(summary_max_calls=16, summary_max_output_tokens=32768, summary_target_tokens=1500)
     manager.config.pop("summary_max_source_chars")  # One whole initial source, like the incident.
     rows = await manager.get_messages()
     rows[2]["content"] = "".join(f"fact-{n:06d};" for n in range(40000))
@@ -231,7 +231,7 @@ async def test_lazy_unequal_ancestors_pause_at_sixteen_and_restore_exact_coverag
     assert pending[0][1] == covered
     assert pending[-1][2] == first["source_chars_total"]
     assert manager.summary is None
-    restored = await large_context(summary_max_output_tokens=32768, summary_target_tokens=1500)
+    restored = await large_context(summary_max_calls=16, summary_max_output_tokens=32768, summary_target_tokens=1500)
     restored.config.pop("summary_max_source_chars")
     await restored.set_messages(original)
     assert restored.restore_checkpoint(record, IDENTITY)["status"] == "resuming"

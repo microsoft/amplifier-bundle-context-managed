@@ -278,7 +278,17 @@ returning an empty or completed-only replacement. Hosts must retain the previous
 acknowledged checkpoint after refusal. Invalid imports are transactional: they do
 not discard previously admitted progress or its compatible completed note.
 
-`summary_max_calls` still bounds each preparation (default 16). Exhaustion raises
+Ordinary finite portable preparation without a host journal finishes its admitted
+source prefix without an implicit call cutoff. An explicitly configured positive
+`summary_max_calls` bounds that preparation; it reports `call_allowance: null`
+when no limit was configured. Stop, source/identity checks, per-request input/output
+limits and real provider failures still interrupt work. Restoring compatible paid
+progress with the default settings finishes only the saved prefix's remaining
+pieces, without regenerating acknowledged pieces or incorporating a newer tail.
+Journal-owned budgets, native recovery/transition budgets (default 16), and the
+one-call settled-maintenance policy are unchanged.
+
+Exhausting an explicit `summary_max_calls` raises
 nonretryable `summary_work_paused`, emits `context:compaction_finished` with
 `outcome: paused`, and retains acknowledged completed pieces without installing a
 provider-failure latch. It does not mean ready or failed SDK work. No foreground
@@ -365,8 +375,9 @@ still bounds portable requests. Providers advertising
 `completion:auto_continue:v1` receive a per-call `auto_continue: false` override
 for auxiliary summaries; normal chat keeps its configured behavior. A response
 ending at its output limit is billed in the evidence but cannot commit a note.
-`summary_max_calls` bounds logical portable calls per preparation pass, including
-failed calls. Cumulative calls across resumed progress are tracked separately;
+An explicit `summary_max_calls` bounds logical portable calls per preparation
+pass, including failed calls. Without a journal or explicit limit, the finite
+source prefix is completed in that pass. Cumulative calls across resumed progress are tracked separately;
 this setting is not a lifetime allowance for an unchanged prefix.
 Completed pieces remain available for compatible continuation, including durable
 progress after restart. It is never an elapsed or read deadline:
