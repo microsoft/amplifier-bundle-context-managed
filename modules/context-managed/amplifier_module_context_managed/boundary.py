@@ -1843,8 +1843,23 @@ class BoundaryContextManager:
                         offer = None
                 fitter, retain = await self._prepare(provider, token_budget, retain_contents, portable_offer=offer)
                 summary_state = copy.deepcopy(self._checkpoint_state())
-                result = await fitter.get_messages_for_request_retaining(retain_contents=retain, provider=provider,
-                    token_budget=token_budget, hard_fit=hard_fit)
+                try:
+                    result = await fitter.get_messages_for_request_retaining(retain_contents=retain, provider=provider,
+                        token_budget=token_budget, hard_fit=hard_fit)
+                except ContextLengthError as fit_error:
+                    limit = getattr(fit_error, "context_input_limit", None)
+                    eligible = self.last_budget.get("eligible_through_message", 0)
+                    checkpointed = self.last_budget.get("checkpoint_through_message", 0)
+                    if (provider is None or type(limit) is not int or limit <= 0
+                            or eligible <= checkpointed):
+                        raise
+                    effective_budget = min(token_budget, limit) if type(token_budget) is int else limit
+                    fitter, retain = await self._prepare(
+                        provider, effective_budget, retain_contents,
+                        reason="provider_overflow", portable_offer=offer)
+                    summary_state = copy.deepcopy(self._checkpoint_state())
+                    result = await fitter.get_messages_for_request_retaining(retain_contents=retain, provider=provider,
+                        token_budget=effective_budget, hard_fit=hard_fit)
             except asyncio.CancelledError:
                 # Preserve validated completed pieces; never stage the active call.
                 if self._summary_progress and not self._summary_progress["completed"]:
