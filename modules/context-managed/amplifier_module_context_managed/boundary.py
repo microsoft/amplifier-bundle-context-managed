@@ -94,6 +94,7 @@ class BoundaryContextManager:
         self._maintenance_waiting = False
         self._continuation_ranges = ()
         self._continuation_selection = None
+        self._continuation_checkpoint = None
 
     @staticmethod
     def _same_prefix(record, messages):
@@ -1417,6 +1418,7 @@ class BoundaryContextManager:
                 self._summary_progress = None
                 self._restored_progress = None
                 self.summary_identity = copy.deepcopy(identity)
+                self._foreground_paid_input = None
                 self.checkpoint_status = {"status": "ready", "throughMessage": end, "originalsAvailable": True}
                 # Our accepted commit advances the expected state. Observers
                 # and final fitting may suspend, but may not replace this view's
@@ -1547,9 +1549,12 @@ class BoundaryContextManager:
             identity = lambda: (self.checkpoint_identity() if self.checkpoint_identity else None,
                                 getattr(provider, "name", None), getattr(provider, "default_model", None))
             selected = copy.deepcopy(identity())
-            if self._continuation_selection != selected:
+            checkpoint_boundary = self.summary[0] if self.summary else 0
+            if (self._continuation_selection != selected
+                    or self._continuation_checkpoint != checkpoint_boundary):
                 self._continuation_ranges = ()
                 self._continuation_selection = selected
+                self._continuation_checkpoint = checkpoint_boundary
             checkpoint = None
 
             def guard():
@@ -1630,7 +1635,7 @@ class BoundaryContextManager:
             await fitter.set_system_prompt_factory(captured_prompt)
         attempted, last_error = set(), first_error
 
-        async def attempt(rows, omitted=False):
+        async def attempt(rows, omitted=False, *, allow_reduced_output=True):
             nonlocal last_error
             guard()
             if omitted:
@@ -1646,13 +1651,13 @@ class BoundaryContextManager:
                 rows.append({"role": "user", "content":
                     "Pending operations (observations, not authorization):\n" + json.dumps(operations),
                     "metadata": {"source": "context-managed-operations", "ephemeral": True, "persisted": True}})
-            key = digest(rows)
+            key = (digest(rows), bool(allow_reduced_output))
             if key in attempted:
                 return None
             attempted.add(key)
             await fitter.set_messages(rows)
             try:
-                result = await fit(fitter, retain)
+                result = await fit(fitter, retain, allow_reduced_output=allow_reduced_output)
             except Exception as error:
                 guard()
                 if not (isinstance(error, ContextLengthError) and hasattr(error, "context_input_limit")
@@ -1671,13 +1676,25 @@ class BoundaryContextManager:
                 result["continuation"] = "incomplete_history"
             return result
 
-        if checkpoint_rows is not None and not provider_overflow:
-            if estimate_pressure(fitter, checkpoint_rows) <= fitter._calculate_budget(token_budget, provider):
-                result = await attempt(checkpoint_rows)
+        # Keep an active bounded continuation window stable until a new checkpoint
+        # lands; never re-expand mid-turn back to an uncompacted tail when a cold
+        # provider discovers its full window after Iteration 1.
+        if (checkpoint_rows is not None and not provider_overflow
+                and not (select_first and self._continuation_ranges)):
+            planned_budget = fitter._calculate_budget(token_budget, provider)
+            cold_measured_provider = (
+                fitter._budget_provenance.get("source") == "max_tokens_fallback"
+                and callable(getattr(provider, "request_budget", None))
+            )
+            if cold_measured_provider or estimate_pressure(fitter, checkpoint_rows) <= planned_budget:
+                result = await attempt(checkpoint_rows, allow_reduced_output=not select_first)
                 if result is not None:
                     return result
         if not omit_full:
-            result = await attempt(self._project(messages, retain, carry, unknown))
+            result = await attempt(
+                self._project(messages, retain, carry, unknown),
+                allow_reduced_output=not select_first,
+            )
             if result is not None:
                 return result
         required = {i for i, row in enumerate(messages) if any(row is item for item in carry)}
@@ -1720,17 +1737,21 @@ class BoundaryContextManager:
             if fixed:
                 indices = [i for start, stop in fixed["selectedRanges"] for i in range(start, stop)]
                 stable = self._project([messages[i] for i in indices], retain, carry, unknown)
-                result = await attempt(stable, True)
+                result = await attempt(stable, True, allow_reduced_output=False)
                 if result is not None:
                     self._continuation_ranges = fixed["selectedRanges"]
                     return result
         for allowance in dict.fromkeys((limit, limit // 2, limit // 4, 0)):
+            is_minimum = allowance == 0
             _, selection = select_window(messages, len(messages), retain, allowance, self._human,
                 estimate_bytes=size, required_indices=required, strict=False, link_results=True)
             if selection is None:
                 indices = range(len(messages))
                 if select_first and not provider_overflow:
-                    result = await attempt(self._project(messages, retain, carry, unknown))
+                    result = await attempt(
+                        self._project(messages, retain, carry, unknown),
+                        allow_reduced_output=is_minimum,
+                    )
                     if result is not None:
                         return result
                 continue
@@ -1739,7 +1760,7 @@ class BoundaryContextManager:
                 continue
             indices = [i for start, end in selection["selectedRanges"] for i in range(start, end)]
             rows = self._project([messages[i] for i in indices], retain, carry, unknown)
-            result = await attempt(rows, True)
+            result = await attempt(rows, True, allow_reduced_output=is_minimum)
             if result is not None:
                 if select_first:
                     self._continuation_ranges = selection["selectedRanges"]
@@ -1751,7 +1772,11 @@ class BoundaryContextManager:
             smaller = reference_settled_results(
                 messages, indices, (latest_results & declared) - active, retain, self._human)
             if smaller is not None:
-                result = await attempt(self._project(smaller, retain, carry, unknown), True)
+                result = await attempt(
+                    self._project(smaller, retain, carry, unknown),
+                    True,
+                    allow_reduced_output=True,
+                )
                 if result is not None:
                     return result
         if isinstance(last_error, ContextLengthError) and hasattr(last_error, "context_input_limit"):
@@ -1827,7 +1852,7 @@ class BoundaryContextManager:
     async def get_messages_for_request_retaining(self, *, retain_contents, provider=None, token_budget=None, hard_fit=False):
         self._cancel_obsolete_maintenance()
         if self.config.get("foreground_continuation") and hard_fit:
-            async def fit(fitter, retain):
+            async def fit(fitter, retain, *, allow_reduced_output=True):
                 return await fitter.get_messages_for_request_retaining(
                     retain_contents=retain, provider=provider, token_budget=token_budget,
                     hard_fit=True, conservative=True)
@@ -1909,7 +1934,7 @@ class BoundaryContextManager:
                         transient_count_error = error
                     raise
             measurement = RequestMeasurement(count)
-            async def fit(fitter, retain):
+            async def fit(fitter, retain, *, allow_reduced_output=True):
                 async def final_count(view):
                     attempt = await measurement.count(view)
                     missing_count = transient_count_error or getattr(measurement, "pressure_error", None)
@@ -1918,7 +1943,7 @@ class BoundaryContextManager:
                     return attempt
                 return await fitter.get_measured_request_view(
                     provider=provider, retain_contents=retain, count_view=final_count,
-                    fit_output=fit_output, conservative=True)
+                    fit_output=fit_output if allow_reduced_output else None, conservative=True)
             result = await self._fit_ordinary(provider, None, retain_contents, fit, measurement, reason)
             result["count_calls"] = count_calls
             return result

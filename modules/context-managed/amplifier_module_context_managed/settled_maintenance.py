@@ -130,7 +130,7 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                                   {"source_revision": source_revision}, context.messages)))
         return (source_current and (writer_current is None or writer_current()) and context.config == config
                 and context._ordinary_transition is None and not task.cancelling()
-                and context._maintenance_task is task and operations_current()
+                and context._maintenance_task is task and (waiting or operations_current())
                 and not (context._is_cancelled and context._is_cancelled())
                 and (context.checkpoint_identity is None or context.checkpoint_identity() == identity))
 
@@ -204,6 +204,9 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                             raise RuntimeError("Checkpoint storage declined the candidate")
                     if paid is not None and paid.allow_append:
                         paid.committed_checkpoint = copy.deepcopy(context._checkpoint_state())
+                    # Advancing the checkpoint allows long autonomous turns to compact
+                    # again later without waiting for a new human message.
+                    context._foreground_paid_input = None
                 except (Exception, asyncio.CancelledError):
                     # A suffix replacement may already have invalidated parts
                     # of the derived state; never restore a stale pointer.
@@ -241,11 +244,15 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
             context._maintenance_task = None
             context._maintenance_waiting = False
         error = None if done.cancelled() else done.exception()
-        observation.finish("cancelled_or_superseded" if done.cancelled() or observation.row["phase"] == "superseded" else
-                           "failed" if error is not None else
-                           "saved" if observation.row["checkpointSaved"] else
-                           "installed" if observation.row["checkpointPublished"] else "no_checkpoint",
-                           error, worker.last_budget if worker is not None else None)
+        outcome = ("cancelled_or_superseded" if done.cancelled() or observation.row["phase"] == "superseded" else
+                   "failed" if error is not None else
+                   "saved" if observation.row["checkpointSaved"] else
+                   "installed" if observation.row["checkpointPublished"] else "no_checkpoint")
+        if outcome == "cancelled_or_superseded" and not context._foreground_unconfirmed:
+            # A cancelled/superseded background task with no unconfirmed call must
+            # not permanently lock out later compaction in the same turn.
+            context._foreground_paid_input = None
+        observation.finish(outcome, error, worker.last_budget if worker is not None else None)
         if error is not None:
             # The bounded public diagnostic keeps the reason without exposing
             # arbitrary exception text or making observer I/O own settlement.
