@@ -1778,6 +1778,9 @@ class BoundaryContextManager:
                 result = await attempt(stable, True, allow_reduced_output=False)
                 if result is not None:
                     self._continuation_ranges = fixed["selectedRanges"]
+                    self._continuation_authoritative = (
+                        self._continuation_authoritative or checkpoint_proved_over_limit
+                    )
                     return result
         for allowance in dict.fromkeys((limit, limit // 2, limit // 4, 0)):
             is_minimum = allowance == 0
@@ -1803,7 +1806,9 @@ class BoundaryContextManager:
                 if select_first:
                     self._continuation_ranges = selection["selectedRanges"]
                     self._continuation_authoritative = (
-                        self._continuation_authoritative or checkpoint_proved_over_limit
+                        self._continuation_authoritative
+                        or checkpoint_proved_over_limit
+                        or bool(provider_overflow)
                     )
                 return result
         if select_first and latest_results and (provider_overflow or hasattr(last_error, "context_input_limit")

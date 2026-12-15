@@ -528,3 +528,65 @@ async def test_persistently_declined_compaction_buys_at_most_one_summary_across_
     # Exactly ONE paid summary across all 6 iterations when nothing could publish.
     assert ctx.summary is None
     assert provider.summaries == 1
+
+
+@pytest.mark.asyncio
+async def test_transient_probe_then_measured_oversized_upgrades_to_authoritative():
+    """Iter 1 unavailable -> Iter 2 measured oversized upgrades fixed window to authoritative so Iter 3 skips checkpoint."""
+    rows = _history_with_checkpoint(12, payload_chars=40_000)
+    ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await ctx.set_messages(rows)
+    ctx.summary = (4, "Oversized checkpoint")
+    ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+    provider = ColdWarmProvider(real_window=400_000, real_output=40_000)
+
+    class RequestMeasurementUnavailable(RuntimeError):
+        def __init__(self, msg: str):
+            super().__init__(msg)
+            self.count_failure = {"kind": "measurement_unavailable", "reason": msg}
+
+    # Iter 1: cold probe (~240K > 200K fallback) fails with real count_failure RuntimeError -> bounded window (non-authoritative)
+    async def count_iter1(view):
+        if "Oversized checkpoint" in str(view):
+            raise RequestMeasurementUnavailable("transient countTokens error")
+        provider.warm = True
+        return attempt(view, 50_000, limit=360_000)
+
+    r1 = await ctx.get_measured_request_view(
+        provider=provider, retain_contents=[], count_view=count_iter1
+    )
+    assert r1["continuation"] == "incomplete_history"
+    assert ctx._continuation_authoritative is False
+
+    # Iter 2: now warm, re-probes checkpoint -> measured over limit, reuses fixed window -> upgrades to authoritative!
+    for row in exchange("iter-2-step", size=64):
+        await ctx.add_message(row)
+
+    async def count_iter2(view):
+        if "Oversized checkpoint" in str(view) or len(view) >= len(ctx.messages):
+            return attempt(view, 400_000, limit=360_000)
+        return attempt(view, 50_000, limit=360_000)
+
+    r2 = await ctx.get_measured_request_view(
+        provider=provider, retain_contents=[], count_view=count_iter2
+    )
+    assert r2["continuation"] == "incomplete_history"
+    assert ctx._continuation_authoritative is True
+
+    # Iter 3: must NOT attempt checkpoint again (would fail if it did!)
+    for row in exchange("iter-3-step", size=64):
+        await ctx.add_message(row)
+
+    async def count_iter3(view):
+        assert "Oversized checkpoint" not in str(view), "Checkpoint must not be re-attempted once proven over limit"
+        return attempt(view, 50_000, limit=360_000)
+
+    r3 = await ctx.get_measured_request_view(
+        provider=provider, retain_contents=[], count_view=count_iter3
+    )
+    assert r3["continuation"] == "incomplete_history"
+    assert "iter-3-step" in str(r3["base_view"])
