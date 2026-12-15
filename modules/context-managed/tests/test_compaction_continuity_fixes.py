@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from amplifier_core import ChatRequest, Message
+from amplifier_core.llm_errors import ContextLengthError
 from amplifier_module_context_managed.boundary import BoundaryContextManager
 
 from .test_ordinary_settled_fitting import exchange
@@ -68,8 +69,8 @@ def _history_with_checkpoint(exchanges: int, *, payload_chars: int = 40_000):
 
 @pytest.mark.asyncio
 async def test_cold_provider_measures_checkpoint_rows_instead_of_200k_fallback_truncation():
-    """A 400K-token chat resuming on a cold 1M provider should not drop history on Iter 1."""
-    rows = _history_with_checkpoint(12, payload_chars=40_000)  # ~250K-300K tokens (>200K fallback, <983K real)
+    """A 300K-token chat resuming on a cold 1M provider should not drop history on Iter 1."""
+    rows = _history_with_checkpoint(12, payload_chars=40_000)
     ctx = BoundaryContextManager({
         "foreground_continuation": True,
         "compaction_schedule": "after_turn",
@@ -99,33 +100,101 @@ async def test_cold_provider_measures_checkpoint_rows_instead_of_200k_fallback_t
 
 
 @pytest.mark.asyncio
-async def test_active_continuation_window_does_not_jump_back_to_oversized_checkpoint_on_iter2():
-    """Once Iter 1 falls back to _continuation_ranges, Iter 2 stays stable until checkpoint advances."""
-    rows = _history_with_checkpoint(16, payload_chars=8_000)
+async def test_cold_provider_respects_explicit_max_tokens_cap():
+    """Cold provider probing must never bypass an explicitly configured max_tokens cap."""
+    rows = _history_with_checkpoint(12, payload_chars=40_000)
+    cold = ColdWarmProvider()
+    warm = ColdWarmProvider()
+    warm.warm = True
+
+    results = []
+    for provider in (cold, warm):
+        ctx = BoundaryContextManager({
+            "foreground_continuation": True,
+            "compaction_schedule": "after_turn",
+            "max_tokens": 16_000,
+            "compaction_notice_enabled": False,
+        })
+        await ctx.set_messages(rows)
+        ctx.summary = (4, "Prior checkpoint summary")
+        ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+
+        async def count(view, _p=provider):
+            req = ChatRequest(messages=[Message(**r) for r in view])
+            decision = await _p.request_budget(req)
+            return {"dispatch": req, "budget_decision": decision}
+
+        results.append(
+            await ctx.get_measured_request_view(
+                provider=provider, retain_contents=[], count_view=count
+            )
+        )
+
+    # Both cold and warm must enforce max_tokens=16_000 identically (bounded continuation).
+    assert results[0]["continuation"] == "incomplete_history"
+    assert results[1]["continuation"] == "incomplete_history"
+    assert results[0]["measured_after"] == results[1]["measured_after"]
+
+
+@pytest.mark.asyncio
+async def test_cold_probe_count_failure_falls_back_to_bounded_selection():
+    """If the speculative cold checkpoint probe fails counting, fall through to bounded selection."""
+    rows = _history_with_checkpoint(12, payload_chars=40_000)
     ctx = BoundaryContextManager({
         "foreground_continuation": True,
         "compaction_schedule": "after_turn",
-        "max_tokens": 20_000,
+        "compaction_notice_enabled": False,
+    })
+    await ctx.set_messages(rows)
+    ctx.summary = (4, "Huge checkpoint summary")
+    ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+    provider = ColdWarmProvider()
+
+    class RequestMeasurementUnavailable(ContextLengthError):
+        pass
+
+    async def count(view):
+        if "Huge checkpoint summary" in str(view):
+            raise RequestMeasurementUnavailable("No usable provider input count was returned")
+        req = ChatRequest(messages=[Message(**r) for r in view])
+        decision = await provider.request_budget(req)
+        return {"dispatch": req, "budget_decision": decision}
+
+    result = await ctx.get_measured_request_view(
+        provider=provider, retain_contents=[], count_view=count
+    )
+
+    assert result["continuation"] == "incomplete_history"
+    assert "Huge checkpoint summary" not in str(result["base_view"])
+
+
+@pytest.mark.asyncio
+async def test_active_continuation_window_does_not_jump_back_to_oversized_checkpoint_on_iter2():
+    """Discriminating regression: estimate <= warm budget, measured count > limit (fails on main)."""
+    # Warm budget = 24,000 - 2,000 - 4,096 = 17,904. Estimate (~14K) <= 17,904 so
+    # checkpoint_rows IS attempted first, and > 17,904 // 2 so select_window omits history.
+    rows = _history_with_checkpoint(12, payload_chars=2_200)
+    ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
         "compaction_notice_enabled": False,
     })
     await ctx.set_messages(rows)
     ctx.summary = (4, "Stale checkpoint summary")
     ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
     provider = ColdWarmProvider(real_window=24_000, real_output=4_000)
+    provider.warm = True
 
-    async def count(view):
-        provider.warm = True
-        # Checkpoint view is oversized (> 20K); bounded continuation window fits.
-        tokens = 25_000 if "Stale checkpoint summary" in str(view) else len(str(view)) // 4
+    async def count_iter1(view):
+        tokens = 25_000 if ("Stale checkpoint summary" in str(view) or len(view) >= len(rows)) else 5_000
         return attempt(view, tokens, limit=20_000)
 
     first = await ctx.get_measured_request_view(
-        provider=provider, retain_contents=[], count_view=count
+        provider=provider, retain_contents=[], count_view=count_iter1
     )
     assert first["continuation"] == "incomplete_history"
     assert ctx._continuation_ranges
 
-    # Append a small tool batch (Iter 2 of the same turn), with provider now warm.
     for row in exchange("iter-2-bash", size=64):
         await ctx.add_message(row)
 
@@ -133,8 +202,6 @@ async def test_active_continuation_window_does_not_jump_back_to_oversized_checkp
 
     async def count_iter2(view):
         dispatched_views.append(str(view))
-        # Even if a loose heuristic thought checkpoint_rows fit, Iter 2 must stay
-        # on _continuation_ranges and never re-try the stale checkpoint view.
         return attempt(view, 5_000, limit=20_000)
 
     second = await ctx.get_measured_request_view(
@@ -144,7 +211,7 @@ async def test_active_continuation_window_does_not_jump_back_to_oversized_checkp
     assert all("Stale checkpoint summary" not in v for v in dispatched_views)
     assert "iter-2-bash" in str(second["base_view"])
 
-    # Once a NEW checkpoint advances summary[0], Iter 3 immediately adopts it.
+    # Once a NEW checkpoint advances (or re-issues with new text), Iter 3 adopts it.
     ctx.summary = (len(ctx.messages) - 4, "Fresh compacted summary")
     third = await ctx.get_measured_request_view(
         provider=provider, retain_contents=[], count_view=count_iter2
@@ -154,19 +221,66 @@ async def test_active_continuation_window_does_not_jump_back_to_oversized_checkp
 
 
 @pytest.mark.asyncio
-async def test_foreground_continuation_trims_history_before_crushing_output_cap():
-    """Optional oversized checkpoint_rows should trim history instead of crushing max_output_tokens."""
-    rows = _history_with_checkpoint(20, payload_chars=4_000)
+async def test_lazy_preserve_evidence_checkpoint_restoration_keeps_continuation_stable():
+    """Restoring a checkpoint lazily inside preserve_evidence() must not reset Iter 2."""
+    rows = _history_with_checkpoint(12, payload_chars=2_200)
     ctx = BoundaryContextManager({
         "foreground_continuation": True,
         "compaction_schedule": "after_turn",
-        "max_tokens": 16_000,
+        "durable_checkpoints": True,
+        "compaction_notice_enabled": False,
+    })
+    await ctx.set_messages(rows)
+    provider = ColdWarmProvider(real_window=24_000, real_output=4_000)
+    provider.warm = True
+
+    async def preserve(messages):
+        if ctx.summary is None:
+            ctx.summary = (4, "Lazily restored checkpoint")
+            ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+        return [{"path": "transcript.jsonl"}]
+
+    ctx.preserve_evidence = preserve
+
+    async def count_iter1(view):
+        tokens = 25_000 if ("Lazily restored checkpoint" in str(view) or len(view) >= len(rows)) else 5_000
+        return attempt(view, tokens, limit=20_000)
+
+    first = await ctx.get_measured_request_view(
+        provider=provider, retain_contents=[], count_view=count_iter1
+    )
+    assert first["continuation"] == "incomplete_history"
+    assert ctx._continuation_ranges
+
+    for row in exchange("iter-2-lazy", size=64):
+        await ctx.add_message(row)
+
+    seen_iter2: list[str] = []
+
+    async def count_iter2(view):
+        seen_iter2.append(str(view))
+        return attempt(view, 5_000, limit=20_000)
+
+    second = await ctx.get_measured_request_view(
+        provider=provider, retain_contents=[], count_view=count_iter2
+    )
+    assert second["continuation"] == "incomplete_history"
+    assert all("Lazily restored checkpoint" not in v for v in seen_iter2)
+
+
+@pytest.mark.asyncio
+async def test_foreground_continuation_trims_history_before_crushing_output_cap():
+    """Discriminating regression: estimate <= warm budget, measured > limit (fails on main)."""
+    rows = _history_with_checkpoint(12, payload_chars=2_200)
+    ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
         "compaction_notice_enabled": False,
     })
     await ctx.set_messages(rows)
     ctx.summary = (4, "Stale summary")
     ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
-    provider = ColdWarmProvider(real_window=20_000, real_output=4_000)
+    provider = ColdWarmProvider(real_window=24_000, real_output=4_000)
     provider.warm = True
 
     fit_output = AsyncMock(
@@ -175,17 +289,17 @@ async def test_foreground_continuation_trims_history_before_crushing_output_cap(
 
     async def count(view):
         req = ChatRequest(messages=[Message(**r) for r in view])
-        size = len(req.model_dump_json().encode()) // 4
+        measured = 25_000 if ("Stale summary" in str(view) or len(view) >= len(rows)) else 5_000
         return {
             "dispatch": req,
             "budget_decision": {
-                "estimated_input_tokens": size,
-                "input_limit_tokens": 16_000,
+                "estimated_input_tokens": measured,
+                "input_limit_tokens": 20_000,
                 "max_output_tokens": 4_000,
                 "measurement": {
                     "kind": "provider_count",
                     "source": "fixture",
-                    "input_tokens": size,
+                    "input_tokens": measured,
                 },
             },
         }
@@ -265,7 +379,7 @@ async def test_foreground_continuation_still_uses_fit_output_on_minimum_candidat
 
 @pytest.mark.asyncio
 async def test_autonomous_turn_can_compact_multiple_times_without_new_human_message():
-    """Publishing a checkpoint must clear _foreground_paid_input so long autonomous turns can compact again."""
+    """Prefix-keyed deduplication lets long autonomous turns compact again as checkpoints advance."""
     rows = [
         {"role": "system", "content": "Required instructions"},
         {"role": "user", "content": "Run a long autonomous multi-hour workflow"},
@@ -298,7 +412,6 @@ async def test_autonomous_turn_can_compact_multiple_times_without_new_human_mess
     assert ctx.summary is not None
     first_through = ctx.summary[0]
     assert provider.summaries == 1
-    assert ctx._foreground_paid_input is None
 
     # Autonomous turn runs many more tool iterations without any new human message.
     for i in range(16):
@@ -313,8 +426,8 @@ async def test_autonomous_turn_can_compact_multiple_times_without_new_human_mess
 
 
 @pytest.mark.asyncio
-async def test_superseded_waiting_compaction_does_not_deadlock_later_compaction_in_same_turn():
-    """If a background compaction is superseded after a confirmed response, later compaction still works."""
+async def test_superseded_compaction_deduplicates_unchanged_prefix_but_allows_advanced_prefix():
+    """Unchanged prefix cannot re-buy identical summary on supersession; advancing end allows next compaction."""
     rows = [
         {"role": "system", "content": "Required instructions"},
         {"role": "user", "content": "Run a long autonomous multi-hour workflow"},
@@ -361,10 +474,18 @@ async def test_superseded_waiting_compaction_does_not_deadlock_later_compaction_
 
     assert ctx.summary is None
     assert not ctx._foreground_unconfirmed
-    assert ctx._foreground_paid_input is None
+    assert provider.summaries == 1
 
-    # Next tool batch in the same turn must be able to compact and publish.
+    # Appending only a status message without advancing the eligible prefix must NOT
+    # re-buy the identical summary.
     provider.complete = orig_complete  # type: ignore[method-assign]
+    await ctx.add_message({"role": "assistant", "content": "Still working..."})
+    ctx._maintenance_requested = True
+    assert ctx.schedule_waiting_compaction(provider=provider, count_view=count, retain_contents=[])
+    await asyncio.gather(ctx._maintenance_task, return_exceptions=True)
+    assert provider.summaries == 1
+
+    # Once a new completed exchange advances the eligible boundary, compaction proceeds.
     for row in exchange("batch2-0", size=1_500):
         await ctx.add_message(row)
     ctx._maintenance_requested = True

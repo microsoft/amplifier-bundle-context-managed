@@ -815,7 +815,7 @@ class BoundaryContextManager:
                        portable_offer=None, anticipated_prompt_tokens=0, skip_optional_summary=False):
         messages, revision = copy.deepcopy(self.messages), self.revision
         self._check_stop()
-        input_key = next(((i, digest(row)) for i, row in reversed(list(enumerate(messages)))
+        human_key = next(((i, digest(row)) for i, row in reversed(list(enumerate(messages)))
                           if self._human(row)), (None, None)) if ordinary else None
         carry = self._carry(messages)
         # Materialize dynamic instructions and operation observations once for
@@ -988,6 +988,12 @@ class BoundaryContextManager:
             return await foreground_select(rows, messages)
         assembled = self._assembled(messages, self.summary, retain, carry)
         end = self._boundary(messages, retain)
+        # Deduplicate optional paid compaction by the exact summarizable prefix
+        # (human input, active checkpoint boundary, eligible end) rather than the
+        # human input alone: unchanged prefixes cannot re-buy identical summaries,
+        # while long autonomous turns can compact again as checkpoints or settled
+        # exchanges advance.
+        input_key = (human_key, self.summary[0] if self.summary else 0, end) if ordinary else None
         unknown = unanswered(messages, self._human)
         covered_unknown = [call for call in unknown if call["source_message"] < end]
         recovery = None
@@ -1418,7 +1424,6 @@ class BoundaryContextManager:
                 self._summary_progress = None
                 self._restored_progress = None
                 self.summary_identity = copy.deepcopy(identity)
-                self._foreground_paid_input = None
                 self.checkpoint_status = {"status": "ready", "throughMessage": end, "originalsAvailable": True}
                 # Our accepted commit advances the expected state. Observers
                 # and final fitting may suspend, but may not replace this view's
@@ -1549,13 +1554,15 @@ class BoundaryContextManager:
             identity = lambda: (self.checkpoint_identity() if self.checkpoint_identity else None,
                                 getattr(provider, "name", None), getattr(provider, "default_model", None))
             selected = copy.deepcopy(identity())
-            checkpoint_boundary = self.summary[0] if self.summary else 0
-            if (self._continuation_selection != selected
-                    or self._continuation_checkpoint != checkpoint_boundary):
-                self._continuation_ranges = ()
-                self._continuation_selection = selected
-                self._continuation_checkpoint = checkpoint_boundary
             checkpoint = None
+
+            def sync_continuation_window():
+                checkpoint_key = (self.summary[0], digest(self.summary[1])) if self.summary else None
+                if (self._continuation_selection != selected
+                        or self._continuation_checkpoint != checkpoint_key):
+                    self._continuation_ranges = ()
+                    self._continuation_selection = copy.deepcopy(selected)
+                    self._continuation_checkpoint = checkpoint_key
 
             def guard():
                 self._check_stop()
@@ -1575,6 +1582,7 @@ class BoundaryContextManager:
                 if selected[0] is None:
                     selected = (copy.deepcopy(identity()[0]), *selected[1:])
                 guard()
+                sync_continuation_window()
 
             guard()
             prompt = await factory() if factory else None
@@ -1583,6 +1591,7 @@ class BoundaryContextManager:
 
             async def select(checkpoint_rows, messages):
                 nonlocal checkpoint
+                sync_continuation_window()
                 checkpoint = copy.deepcopy(self._checkpoint_state())
                 return await self._fit_continuation(fit, retain, guard, operations, token_budget,
                     provider, None, prompt, omit_full=True, select_first=True,
@@ -1598,6 +1607,7 @@ class BoundaryContextManager:
                         guard()
                         return prepared
                     fitter, protected = prepared
+                    sync_continuation_window()
                     checkpoint = copy.deepcopy(self._checkpoint_state())
                     result = await fit(fitter, protected)
                 except (CompactionError, ContextLengthError) as error:
@@ -1608,6 +1618,7 @@ class BoundaryContextManager:
                             or isinstance(error, ContextLengthError)
                             and (after_turn or not hasattr(error, "context_input_limit"))):
                         raise
+                    sync_continuation_window()
                     checkpoint = copy.deepcopy(self._checkpoint_state())
                     result = await self._fit_continuation(
                         fit, retain, guard, operations, token_budget, provider, error, prompt,
@@ -1635,7 +1646,7 @@ class BoundaryContextManager:
             await fitter.set_system_prompt_factory(captured_prompt)
         attempted, last_error = set(), first_error
 
-        async def attempt(rows, omitted=False, *, allow_reduced_output=True):
+        async def attempt(rows, omitted=False, *, allow_reduced_output=True, probe_only=False):
             nonlocal last_error
             guard()
             if omitted:
@@ -1661,7 +1672,8 @@ class BoundaryContextManager:
             except Exception as error:
                 guard()
                 if not (isinstance(error, ContextLengthError) and hasattr(error, "context_input_limit")
-                        or select_first and transient_count_unavailable(error)):
+                        or select_first and transient_count_unavailable(error)
+                        or (probe_only and not isinstance(error, RuntimeError))):
                     raise
                 last_error = error
                 return None
@@ -1682,12 +1694,22 @@ class BoundaryContextManager:
         if (checkpoint_rows is not None and not provider_overflow
                 and not (select_first and self._continuation_ranges)):
             planned_budget = fitter._calculate_budget(token_budget, provider)
-            cold_measured_provider = (
-                fitter._budget_provenance.get("source") == "max_tokens_fallback"
+            checkpoint_estimate = estimate_pressure(fitter, checkpoint_rows)
+            cold_measured_probe = (
+                checkpoint_estimate > planned_budget
+                and checkpoint_estimate <= 2_000_000
+                and fitter._budget_provenance.get("source") == "max_tokens_fallback"
+                and not fitter._budget_provenance.get("capped")
+                and token_budget is None
+                and fitter.max_tokens is None
                 and callable(getattr(provider, "request_budget", None))
             )
-            if cold_measured_provider or estimate_pressure(fitter, checkpoint_rows) <= planned_budget:
-                result = await attempt(checkpoint_rows, allow_reduced_output=not select_first)
+            if checkpoint_estimate <= planned_budget or cold_measured_probe:
+                result = await attempt(
+                    checkpoint_rows,
+                    allow_reduced_output=not select_first,
+                    probe_only=cold_measured_probe,
+                )
                 if result is not None:
                     return result
         if not omit_full:
@@ -1828,8 +1850,8 @@ class BoundaryContextManager:
             # Preparation must survive append-compatible foreground work too:
             # a succession of fast tool batches must not cancel every count
             # before its one summary can start. The snapshot owner guards the
-            # prefix, provider, writer, operations and Stop before paying or
-            # publishing. New input never waits for this optional checkpoint.
+            # prefix, provider, writer and Stop before paying or publishing.
+            # New input never waits for this optional checkpoint.
             return
         self.cancel_settled_compaction()
 
