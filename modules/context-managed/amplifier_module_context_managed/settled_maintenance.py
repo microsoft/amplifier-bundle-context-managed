@@ -130,7 +130,7 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                                   {"source_revision": source_revision}, context.messages)))
         return (source_current and (writer_current is None or writer_current()) and context.config == config
                 and context._ordinary_transition is None and not task.cancelling()
-                and context._maintenance_task is task and operations_current()
+                and context._maintenance_task is task and (waiting or operations_current())
                 and not (context._is_cancelled and context._is_cancelled())
                 and (context.checkpoint_identity is None or context.checkpoint_identity() == identity))
 

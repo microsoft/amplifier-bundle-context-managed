@@ -14,8 +14,8 @@ from .test_settled_foreground import attempt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
-    "complete", "human_input", "stop", "stop_late_response", "delegate_settled",
-    "history_replaced", "provider_changed", "writer_changed",
+    "complete", "human_input", "delegate_settled", "new_delegate_spawned",
+    "stop", "stop_late_response", "history_replaced", "provider_changed", "writer_changed",
 ])
 async def test_wait_checkpoint_compacts_once_without_rewriting_active_delegate(outcome):
     rows = [{"role": "system", "content": "Keep Stop and never replay a delegate."},
@@ -83,6 +83,8 @@ async def test_wait_checkpoint_compacts_once_without_rewriting_active_delegate(o
                 await asyncio.wait_for(cancellation_seen.wait(), 2)
         elif outcome == "delegate_settled":
             operations[0]["status"] = "completed"
+        elif outcome == "new_delegate_spawned":
+            operations.append({"job_id": "second-job", "call_id": "second-call", "status": "queued"})
         elif outcome == "history_replaced":
             await context.set_messages([{"role": "user", "content": "A DIFFERENT CONVERSATION"}])
         elif outcome == "provider_changed":
@@ -92,12 +94,13 @@ async def test_wait_checkpoint_compacts_once_without_rewriting_active_delegate(o
         finish.set()
         await asyncio.gather(task, return_exceptions=True)
         assert model.compact_context.await_count == 1
-        assert bool(context.summary) == (outcome in {"complete", "human_input"})
+        publishable = {"complete", "human_input", "delegate_settled", "new_delegate_spawned"}
+        assert bool(context.summary) == (outcome in publishable)
         if outcome == "history_replaced":
             assert context.messages == [{"role": "user", "content": "A DIFFERENT CONVERSATION"}]
         else:
             assert context.messages[:len(original)] == original
-        if outcome in {"complete", "human_input"}:
+        if outcome in publishable:
             after = await foreground()
             assert after["measured_after"] < before["measured_after"] / 2
             view = after["base_view"]
@@ -111,8 +114,8 @@ async def test_wait_checkpoint_compacts_once_without_rewriting_active_delegate(o
             assert not context._foreground_unconfirmed
         elif outcome in {"stop", "stop_late_response"}:
             assert not context.schedule_waiting_compaction(provider=model, count_view=count, retain_contents=[])
-        elif outcome in {"delegate_settled", "history_replaced", "provider_changed", "writer_changed"}:
-            # A completed remote response remains known even if an operation
+        elif outcome in {"history_replaced", "provider_changed", "writer_changed"}:
+            # A completed remote response remains known even if a contract
             # change prevents publishing the optional checkpoint.
             assert not context._foreground_unconfirmed
     finally:
