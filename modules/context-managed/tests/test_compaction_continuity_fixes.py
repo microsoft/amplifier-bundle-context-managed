@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 from amplifier_core import ChatRequest, Message
-from amplifier_core.llm_errors import ContextLengthError
 from amplifier_module_context_managed.boundary import BoundaryContextManager
 
 from .test_ordinary_settled_fitting import exchange
@@ -137,8 +136,36 @@ async def test_cold_provider_respects_explicit_max_tokens_cap():
 
 
 @pytest.mark.asyncio
-async def test_cold_probe_count_failure_falls_back_to_bounded_selection():
-    """If the speculative cold checkpoint probe fails counting, fall through to bounded selection."""
+async def test_cold_provider_with_large_max_tokens_probes_and_does_not_get_stuck():
+    """Cold provider with max_tokens=400_000 and ~120K history probes on Iter 1 without sticking."""
+    rows = _history_with_checkpoint(12, payload_chars=40_000)
+    ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "max_tokens": 400_000,
+        "compaction_notice_enabled": False,
+    })
+    await ctx.set_messages(rows)
+    ctx.summary = (4, "Prior checkpoint summary")
+    ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+    provider = ColdWarmProvider()
+
+    async def count(view):
+        req = ChatRequest(messages=[Message(**r) for r in view])
+        decision = await provider.request_budget(req)
+        return {"dispatch": req, "budget_decision": decision}
+
+    first = await ctx.get_measured_request_view(
+        provider=provider, retain_contents=[], count_view=count
+    )
+    assert provider.warm is True
+    assert first.get("continuation") != "incomplete_history"
+    assert "Prior checkpoint summary" in str(first["base_view"])
+
+
+@pytest.mark.asyncio
+async def test_cold_probe_real_runtime_error_count_failure_falls_back_and_recovers_on_iter2():
+    """Real RequestMeasurementUnavailable(RuntimeError) with count_failure falls back on Iter 1 and recovers on Iter 2."""
     rows = _history_with_checkpoint(12, payload_chars=40_000)
     ctx = BoundaryContextManager({
         "foreground_continuation": True,
@@ -146,26 +173,60 @@ async def test_cold_probe_count_failure_falls_back_to_bounded_selection():
         "compaction_notice_enabled": False,
     })
     await ctx.set_messages(rows)
-    ctx.summary = (4, "Huge checkpoint summary")
+    ctx.summary = (4, "Recoverable checkpoint summary")
     ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
     provider = ColdWarmProvider()
 
-    class RequestMeasurementUnavailable(ContextLengthError):
-        pass
+    class RequestMeasurementUnavailable(RuntimeError):
+        def __init__(self, msg: str):
+            super().__init__(msg)
+            self.count_failure = {"kind": "measurement_unavailable", "reason": msg}
+
+    fail_first = True
 
     async def count(view):
-        if "Huge checkpoint summary" in str(view):
+        nonlocal fail_first
+        if fail_first and "Recoverable checkpoint summary" in str(view):
+            fail_first = False
             raise RequestMeasurementUnavailable("No usable provider input count was returned")
         req = ChatRequest(messages=[Message(**r) for r in view])
         decision = await provider.request_budget(req)
         return {"dispatch": req, "budget_decision": decision}
 
-    result = await ctx.get_measured_request_view(
+    first = await ctx.get_measured_request_view(
         provider=provider, retain_contents=[], count_view=count
     )
+    assert first["continuation"] == "incomplete_history"
+    assert "Recoverable checkpoint summary" not in str(first["base_view"])
 
-    assert result["continuation"] == "incomplete_history"
-    assert "Huge checkpoint summary" not in str(result["base_view"])
+    # Because Iter 1 fell back on a count failure (not an authoritative over-limit result),
+    # Iter 2 re-probes once warm and recovers the full checkpoint view instead of staying stuck.
+    for row in exchange("iter-2-after-transient-count", size=64):
+        await ctx.add_message(row)
+    second = await ctx.get_measured_request_view(
+        provider=provider, retain_contents=[], count_view=count
+    )
+    assert second.get("continuation") != "incomplete_history"
+    assert "Recoverable checkpoint summary" in str(second["base_view"])
+
+    # Unrelated non-measurement errors (e.g. ValueError) must still propagate, not be swallowed.
+    cold_ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await cold_ctx.set_messages(rows)
+    cold_ctx.summary = (4, "Checkpoint summary")
+    cold_ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+    cold_provider = ColdWarmProvider()
+
+    async def bad_count(view):
+        raise ValueError("unexpected programmer bug")
+
+    with pytest.raises(ValueError, match="unexpected programmer bug"):
+        await cold_ctx.get_measured_request_view(
+            provider=cold_provider, retain_contents=[], count_view=bad_count
+        )
 
 
 @pytest.mark.asyncio
@@ -426,8 +487,8 @@ async def test_autonomous_turn_can_compact_multiple_times_without_new_human_mess
 
 
 @pytest.mark.asyncio
-async def test_superseded_compaction_deduplicates_unchanged_prefix_but_allows_advanced_prefix():
-    """Unchanged prefix cannot re-buy identical summary on supersession; advancing end allows next compaction."""
+async def test_persistently_declined_compaction_buys_at_most_one_summary_across_autonomous_iterations():
+    """Declined or unshrinkable paid summaries latch per (human_key, checkpoint_through) — no unbounded re-buys."""
     rows = [
         {"role": "system", "content": "Required instructions"},
         {"role": "user", "content": "Run a long autonomous multi-hour workflow"},
@@ -445,51 +506,25 @@ async def test_superseded_compaction_deduplicates_unchanged_prefix_but_allows_ad
     })
     await ctx.set_messages(rows)
     ctx.evidence_refs = [{"path": "transcript.jsonl"}]
+    # Storage declines every checkpoint candidate.
+    ctx.persist_checkpoint = lambda *a, **kw: False
     provider = ColdWarmProvider(real_window=20_000, real_output=4_000)
     provider.warm = True
-
-    started, release = asyncio.Event(), asyncio.Event()
-    orig_complete = provider.complete
-
-    async def gated_complete(request, **kwargs):
-        started.set()
-        await release.wait()
-        return await orig_complete(request, **kwargs)
-
-    provider.complete = gated_complete  # type: ignore[method-assign]
 
     async def count(view):
         req = ChatRequest(messages=[Message(**r) for r in view])
         size = len(req.model_dump_json().encode()) // 4
         return attempt(view, size, limit=16_000)
 
-    ctx._maintenance_requested = True
-    assert ctx.schedule_waiting_compaction(provider=provider, count_view=count, retain_contents=[])
-    task = ctx._maintenance_task
-    await asyncio.wait_for(started.wait(), 2)
-    # Supersede via writer change while the confirmed call finishes.
-    ctx.persist_checkpoint = lambda: True
-    release.set()
-    await asyncio.gather(task, return_exceptions=True)
+    for step in range(6):
+        ctx._maintenance_requested = True
+        assert ctx.schedule_waiting_compaction(
+            provider=provider, count_view=count, retain_contents=[]
+        )
+        await asyncio.gather(ctx._maintenance_task, return_exceptions=True)
+        for row in exchange(f"iter-{step}", size=1_500):
+            await ctx.add_message(row)
 
+    # Exactly ONE paid summary across all 6 iterations when nothing could publish.
     assert ctx.summary is None
-    assert not ctx._foreground_unconfirmed
     assert provider.summaries == 1
-
-    # Appending only a status message without advancing the eligible prefix must NOT
-    # re-buy the identical summary.
-    provider.complete = orig_complete  # type: ignore[method-assign]
-    await ctx.add_message({"role": "assistant", "content": "Still working..."})
-    ctx._maintenance_requested = True
-    assert ctx.schedule_waiting_compaction(provider=provider, count_view=count, retain_contents=[])
-    await asyncio.gather(ctx._maintenance_task, return_exceptions=True)
-    assert provider.summaries == 1
-
-    # Once a new completed exchange advances the eligible boundary, compaction proceeds.
-    for row in exchange("batch2-0", size=1_500):
-        await ctx.add_message(row)
-    ctx._maintenance_requested = True
-    assert ctx.schedule_waiting_compaction(provider=provider, count_view=count, retain_contents=[])
-    await asyncio.gather(ctx._maintenance_task)
-    assert ctx.summary is not None
-    assert provider.summaries == 2

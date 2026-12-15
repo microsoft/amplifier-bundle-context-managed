@@ -93,6 +93,7 @@ class BoundaryContextManager:
         self._maintenance_requested = False
         self._maintenance_waiting = False
         self._continuation_ranges = ()
+        self._continuation_authoritative = False
         self._continuation_selection = None
         self._continuation_checkpoint = None
 
@@ -135,6 +136,7 @@ class BoundaryContextManager:
     async def set_messages(self, messages):
         self._cancel_obsolete_maintenance()
         self._continuation_ranges = ()
+        self._continuation_authoritative = False
         replacement = copy.deepcopy(messages)
         self._checkpoint_prefix_digest.clear()
         # A completed background job can replace a tool receipt in the recent
@@ -988,12 +990,12 @@ class BoundaryContextManager:
             return await foreground_select(rows, messages)
         assembled = self._assembled(messages, self.summary, retain, carry)
         end = self._boundary(messages, retain)
-        # Deduplicate optional paid compaction by the exact summarizable prefix
-        # (human input, active checkpoint boundary, eligible end) rather than the
-        # human input alone: unchanged prefixes cannot re-buy identical summaries,
-        # while long autonomous turns can compact again as checkpoints or settled
-        # exchanges advance.
-        input_key = (human_key, self.summary[0] if self.summary else 0, end) if ordinary else None
+        # Deduplicate optional paid compaction by (human input, active checkpoint
+        # boundary) rather than the human input alone: a published checkpoint
+        # advances summary[0] and unlocks subsequent compactions in long
+        # autonomous turns, while a declined or unshrinkable paid summary stays
+        # latched for that input instead of re-buying on every tool iteration.
+        input_key = (human_key, self.summary[0] if self.summary else 0) if ordinary else None
         unknown = unanswered(messages, self._human)
         covered_unknown = [call for call in unknown if call["source_message"] < end]
         recovery = None
@@ -1561,6 +1563,7 @@ class BoundaryContextManager:
                 if (self._continuation_selection != selected
                         or self._continuation_checkpoint != checkpoint_key):
                     self._continuation_ranges = ()
+                    self._continuation_authoritative = False
                     self._continuation_selection = copy.deepcopy(selected)
                     self._continuation_checkpoint = checkpoint_key
 
@@ -1673,7 +1676,10 @@ class BoundaryContextManager:
                 guard()
                 if not (isinstance(error, ContextLengthError) and hasattr(error, "context_input_limit")
                         or select_first and transient_count_unavailable(error)
-                        or (probe_only and not isinstance(error, RuntimeError))):
+                        or (probe_only and (
+                            isinstance(getattr(error, "count_failure", None), dict)
+                            or transient_count_unavailable(error)
+                        ))):
                     raise
                 last_error = error
                 return None
@@ -1688,20 +1694,24 @@ class BoundaryContextManager:
                 result["continuation"] = "incomplete_history"
             return result
 
-        # Keep an active bounded continuation window stable until a new checkpoint
-        # lands; never re-expand mid-turn back to an uncompacted tail when a cold
-        # provider discovers its full window after Iteration 1.
+        # Keep an active bounded continuation window stable after an authoritative
+        # over-limit measurement until a new checkpoint lands; never re-expand
+        # mid-turn back to an over-limit checkpoint, and never stay stuck after a
+        # transient count failure or fallback-budget pick.
+        checkpoint_proved_over_limit = False
         if (checkpoint_rows is not None and not provider_overflow
-                and not (select_first and self._continuation_ranges)):
+                and not (select_first and self._continuation_ranges and self._continuation_authoritative)):
             planned_budget = fitter._calculate_budget(token_budget, provider)
             checkpoint_estimate = estimate_pressure(fitter, checkpoint_rows)
+            cap_allows_checkpoint = (
+                (token_budget is None or checkpoint_estimate <= token_budget)
+                and (fitter.max_tokens is None or checkpoint_estimate <= fitter.max_tokens)
+            )
             cold_measured_probe = (
                 checkpoint_estimate > planned_budget
                 and checkpoint_estimate <= 2_000_000
+                and cap_allows_checkpoint
                 and fitter._budget_provenance.get("source") == "max_tokens_fallback"
-                and not fitter._budget_provenance.get("capped")
-                and token_budget is None
-                and fitter.max_tokens is None
                 and callable(getattr(provider, "request_budget", None))
             )
             if checkpoint_estimate <= planned_budget or cold_measured_probe:
@@ -1711,7 +1721,11 @@ class BoundaryContextManager:
                     probe_only=cold_measured_probe,
                 )
                 if result is not None:
+                    self._continuation_ranges = ()
+                    self._continuation_authoritative = False
                     return result
+                if isinstance(last_error, ContextLengthError) and hasattr(last_error, "context_input_limit"):
+                    checkpoint_proved_over_limit = True
         if not omit_full:
             result = await attempt(
                 self._project(messages, retain, carry, unknown),
@@ -1719,6 +1733,8 @@ class BoundaryContextManager:
             )
             if result is not None:
                 return result
+            if isinstance(last_error, ContextLengthError) and hasattr(last_error, "context_input_limit"):
+                checkpoint_proved_over_limit = True
         required = {i for i, row in enumerate(messages) if any(row is item for item in carry)}
         # Keep live batches, queued receipts, and ambiguous repeated call IDs.
         # Historical unanswered calls already have an explicit no-replay carrier.
@@ -1786,6 +1802,9 @@ class BoundaryContextManager:
             if result is not None:
                 if select_first:
                     self._continuation_ranges = selection["selectedRanges"]
+                    self._continuation_authoritative = (
+                        self._continuation_authoritative or checkpoint_proved_over_limit
+                    )
                 return result
         if select_first and latest_results and (provider_overflow or hasattr(last_error, "context_input_limit")
                 or transient_count_unavailable(last_error)):
