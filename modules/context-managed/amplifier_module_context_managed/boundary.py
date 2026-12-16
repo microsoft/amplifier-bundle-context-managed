@@ -885,7 +885,18 @@ class BoundaryContextManager:
         evidence_refs = self.evidence_refs
         if self.config.get("durable_checkpoints") and self.preserve_evidence:
             try:
-                evidence_refs = await self.preserve_evidence(copy.deepcopy(messages))
+                # Default to deepcopy so arbitrary third-party callbacks cannot
+                # mutate nested message dicts; callbacks that explicitly declare
+                # readonly_messages = True (including through mount_boundary's
+                # capability wrapper) avoid the extra deepcopy.
+                resolver = getattr(self.preserve_evidence, "_resolve_readonly", None)
+                readonly = (
+                    resolver() is True
+                    if callable(resolver)
+                    else getattr(self.preserve_evidence, "readonly_messages", False) is True
+                )
+                payload = list(messages) if readonly else copy.deepcopy(messages)
+                evidence_refs = await self.preserve_evidence(payload)
             except Exception as error:
                 if ordinary:
                     raise RuntimeError("Host evidence preservation failed; no foreground fitting was attempted") from error
@@ -2055,6 +2066,9 @@ async def mount_boundary(coordinator, config):
             if callback is None:
                 raise RuntimeError("Durable checkpoints require a host context.preserve_evidence callback before request fitting")
             return await callback(messages)
+        preserve._resolve_readonly = lambda: getattr(
+            coordinator.get_capability("context.preserve_evidence"), "readonly_messages", False
+        ) is True
         context.preserve_evidence = preserve
         context.persist_checkpoint = lambda: (coordinator.get_capability("context.persist_checkpoint") or (lambda: None))()
         coordinator.register_capability("context.checkpoint.export", context.export_checkpoint)
