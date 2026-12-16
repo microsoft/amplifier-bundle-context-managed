@@ -12,53 +12,63 @@ from .summary import request_fits, public_messages
 _IMAGE_TOKEN_ALLOWANCE = 2048
 
 
-def _strip_media_payloads(value):
-    """Return (sanitized_value, image_count) with raw base64 image data omitted.
+def _strip_media_payloads(dumped_request):
+    """Return (sanitized_request, image_count) stripping raw base64 media ONLY in message content blocks.
 
-    Base64 image strings can be megabytes long and are tokenized as vision
-    patches rather than 1 UTF-8 byte per token. Replacing raw image bytes with
-    a bounded per-image allowance prevents multi-megabyte screenshots from
-    triggering false multi-million-token budget failures on estimate-only
-    providers while keeping text/tool accounting strictly conservative.
+    Restricts stripping strictly to recognized media blocks inside top-level
+    ``messages[*].content`` lists (never recursing into tool arguments, tool
+    schemas, or arbitrary dicts) and preserves any unrelated sibling keys.
     """
-    if isinstance(value, dict):
-        btype = value.get("type")
-        if btype == "image" and isinstance(value.get("source"), dict):
-            src = value["source"]
-            if isinstance(src.get("data"), str) and len(src["data"]) > 64:
-                clean_src = {**src, "data": "<image_data>"}
-                return {**value, "source": clean_src}, 1
-            return value, 1
-        if btype == "image_url" and "image_url" in value:
-            return {"type": "image_url"}, 1
-        out = {}
-        images = 0
-        changed = False
-        for k, v in value.items():
-            nv, nimg = _strip_media_payloads(v)
-            images += nimg
-            if nv is not v:
-                changed = True
-            out[k] = nv
-        return (out if changed else value), images
-    if isinstance(value, list):
-        out = []
-        images = 0
-        changed = False
-        for item in value:
-            ni, nimg = _strip_media_payloads(item)
-            images += nimg
-            if ni is not item:
-                changed = True
-            out.append(ni)
-        return (out if changed else value), images
-    return value, 0
+    if not isinstance(dumped_request, dict):
+        return dumped_request, 0
+    messages = dumped_request.get("messages")
+    if not isinstance(messages, list):
+        return dumped_request, 0
+    new_messages = []
+    images = 0
+    changed = False
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            new_messages.append(msg)
+            continue
+        new_parts = []
+        msg_changed = False
+        for part in msg["content"]:
+            if not isinstance(part, dict):
+                new_parts.append(part)
+                continue
+            btype = part.get("type")
+            if not isinstance(btype, str):
+                new_parts.append(part)
+                continue
+            if btype == "image" and isinstance(part.get("source"), dict):
+                images += 1
+                src = part["source"]
+                if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                    new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                    msg_changed = True
+                else:
+                    new_parts.append(part)
+            elif btype in {"image_url", "input_image"} and "image_url" in part:
+                images += 1
+                new_parts.append({**part, "image_url": "<image_url>"})
+                msg_changed = True
+            else:
+                new_parts.append(part)
+        if msg_changed:
+            changed = True
+            new_messages.append({**msg, "content": new_parts})
+        else:
+            new_messages.append(msg)
+    if not changed:
+        return dumped_request, images
+    return {**dumped_request, "messages": new_messages}, images
 
 
 def conservative_tokens(request):
     # Include structured tool arguments, tools and overlays when no authoritative
-    # count exists. Strip raw base64 image bytes so screenshots use a bounded
-    # per-image allowance rather than 1 token per base64 byte.
+    # count exists. Strip raw base64 image bytes inside message content blocks so
+    # screenshots use a bounded per-image allowance rather than 1 token per base64 byte.
     dumped = request.model_dump(mode="json", exclude_none=True)
     sanitized, image_count = _strip_media_payloads(dumped)
     return (

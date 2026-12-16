@@ -53,6 +53,34 @@ def test_conservative_tokens_strips_base64_image_payloads_with_bounded_allowance
     assert 4096 <= tokens < 10_000
 
 
+def test_conservative_tokens_preserves_tool_arguments_and_sibling_fields():
+    """Media stripping must NOT touch arbitrary dicts in tool arguments or drop sibling keys."""
+    from amplifier_core.message_models import ToolCallBlock
+
+    large_payload = "T" * 10_000
+    request = ChatRequest(
+        messages=[
+            Message(
+                role="assistant",
+                content=[
+                    ToolCallBlock(
+                        id="call_1",
+                        name="write_json",
+                        input={
+                            "type": "image_url",
+                            "image_url": "https://example.com/a.png",
+                            "text": large_payload,
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+    tokens = conservative_tokens(request)
+    # Tool argument text must still be counted conservatively (never stripped!).
+    assert tokens >= 10_000
+
+
 @pytest.mark.asyncio
 async def test_hard_fit_allows_estimate_provider_with_large_base64_screenshots():
     """End-to-end RequestContext hard_fit with 2.44MB PNGs and estimate-only provider."""

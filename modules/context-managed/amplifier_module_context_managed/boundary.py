@@ -1313,13 +1313,17 @@ class BoundaryContextManager:
                             if native_draft is not None:
                                 request = await native_draft.fit(request, provider, 2 * budget, check_summary_contract)
                             try:
-                                request_digest = digest(request.model_dump(mode="json"))
+                                request_json = request.model_dump(mode="json")
+                                request_digest = digest(request_json)
+                                request_bytes = len(json.dumps(request_json, ensure_ascii=False).encode("utf-8"))
                                 if held and refusal["counted"] and (
                                     refusal["request"] == request_digest
                                     or (
                                         self._settled_maintenance
                                         and isinstance(refusal.get("message_count"), int)
+                                        and isinstance(refusal.get("request_bytes"), int)
                                         and len(request.messages) >= refusal["message_count"]
+                                        and request_bytes >= refusal["request_bytes"]
                                     )
                                 ):
                                     raise self._native_oversized()
@@ -1348,6 +1352,7 @@ class BoundaryContextManager:
                                         "checkpoint": digest(summary_state), "counted": counted,
                                         "request": request_digest, "source_revision": source_revision,
                                         "message_count": len(request.messages),
+                                        "request_bytes": request_bytes,
                                     }
                                     raise self._native_oversized()
                                 if held:
