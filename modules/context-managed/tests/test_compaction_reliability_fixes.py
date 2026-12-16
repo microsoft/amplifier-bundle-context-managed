@@ -81,6 +81,39 @@ def test_conservative_tokens_preserves_tool_arguments_and_sibling_fields():
     assert tokens >= 10_000
 
 
+def test_conservative_tokens_strips_images_nested_inside_tool_result_content():
+    """Images nested inside tool_result content lists must also use bounded allowance."""
+    from amplifier_module_context_managed.request_context import _strip_media_payloads
+
+    dumped = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": [
+                            {"type": "text", "text": "screenshot captured"},
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": "P" * 1_000_000,
+                                },
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    sanitized, count = _strip_media_payloads(dumped)
+    assert count == 1
+    assert len(str(sanitized)) < 1000
+
+
 @pytest.mark.asyncio
 async def test_hard_fit_allows_estimate_provider_with_large_base64_screenshots():
     """End-to-end RequestContext hard_fit with 2.44MB PNGs and estimate-only provider."""

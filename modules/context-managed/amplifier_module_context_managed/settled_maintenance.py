@@ -270,7 +270,13 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
             # native_input_oversized uses _foreground_native_refusal for 0-cost refusal.
             err_code = getattr(error, "code", type(error).__name__)
             retryable = getattr(error, "retryable", False)
-            if not retryable and err_code != "native_input_oversized":
+            # Never engage failure backoff on benign deferrals (e.g. ordinary_compaction_deferred)
+            # or native_input_oversized (which uses _foreground_native_refusal for 0-cost refusal).
+            is_benign_deferral = (
+                err_code == "ordinary_compaction_deferred"
+                or (isinstance(err_code, str) and err_code.endswith("_deferred"))
+            )
+            if not retryable and err_code != "native_input_oversized" and not is_benign_deferral:
                 prev = getattr(context, "_maintenance_failure_backoff", None)
                 ckpt_digest = digest(checkpoint)
                 same = (

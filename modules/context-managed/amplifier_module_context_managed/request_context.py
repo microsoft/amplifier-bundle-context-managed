@@ -12,12 +12,51 @@ from .summary import request_fits, public_messages
 _IMAGE_TOKEN_ALLOWANCE = 2048
 
 
+def _strip_media_in_content_list(parts):
+    """Strip raw base64 media payloads from a recognized content block list."""
+    new_parts = []
+    images = 0
+    changed = False
+    for part in parts:
+        if not isinstance(part, dict):
+            new_parts.append(part)
+            continue
+        btype = part.get("type")
+        if not isinstance(btype, str):
+            new_parts.append(part)
+            continue
+        if btype == "image" and isinstance(part.get("source"), dict):
+            images += 1
+            src = part["source"]
+            if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                changed = True
+            else:
+                new_parts.append(part)
+        elif btype in {"image_url", "input_image"} and "image_url" in part:
+            images += 1
+            new_parts.append({**part, "image_url": "<image_url>"})
+            changed = True
+        elif btype == "tool_result" and isinstance(part.get("content"), list):
+            nested_parts, nested_imgs, nested_changed = _strip_media_in_content_list(part["content"])
+            images += nested_imgs
+            if nested_changed:
+                new_parts.append({**part, "content": nested_parts})
+                changed = True
+            else:
+                new_parts.append(part)
+        else:
+            new_parts.append(part)
+    return (new_parts if changed else parts), images, changed
+
+
 def _strip_media_payloads(dumped_request):
     """Return (sanitized_request, image_count) stripping raw base64 media ONLY in message content blocks.
 
     Restricts stripping strictly to recognized media blocks inside top-level
-    ``messages[*].content`` lists (never recursing into tool arguments, tool
-    schemas, or arbitrary dicts) and preserves any unrelated sibling keys.
+    ``messages[*].content`` lists (and nested ``tool_result.content`` block
+    lists, never recursing into tool arguments, tool schemas, or arbitrary
+    dicts) and preserves any unrelated sibling keys.
     """
     if not isinstance(dumped_request, dict):
         return dumped_request, 0
@@ -31,30 +70,8 @@ def _strip_media_payloads(dumped_request):
         if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
             new_messages.append(msg)
             continue
-        new_parts = []
-        msg_changed = False
-        for part in msg["content"]:
-            if not isinstance(part, dict):
-                new_parts.append(part)
-                continue
-            btype = part.get("type")
-            if not isinstance(btype, str):
-                new_parts.append(part)
-                continue
-            if btype == "image" and isinstance(part.get("source"), dict):
-                images += 1
-                src = part["source"]
-                if isinstance(src.get("data"), str) and len(src["data"]) > 64:
-                    new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
-                    msg_changed = True
-                else:
-                    new_parts.append(part)
-            elif btype in {"image_url", "input_image"} and "image_url" in part:
-                images += 1
-                new_parts.append({**part, "image_url": "<image_url>"})
-                msg_changed = True
-            else:
-                new_parts.append(part)
+        new_parts, msg_imgs, msg_changed = _strip_media_in_content_list(msg["content"])
+        images += msg_imgs
         if msg_changed:
             changed = True
             new_messages.append({**msg, "content": new_parts})
