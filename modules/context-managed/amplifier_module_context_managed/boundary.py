@@ -885,7 +885,7 @@ class BoundaryContextManager:
         evidence_refs = self.evidence_refs
         if self.config.get("durable_checkpoints") and self.preserve_evidence:
             try:
-                evidence_refs = await self.preserve_evidence(copy.deepcopy(messages))
+                evidence_refs = await self.preserve_evidence(list(messages))
             except Exception as error:
                 if ordinary:
                     raise RuntimeError("Host evidence preservation failed; no foreground fitting was attempted") from error
