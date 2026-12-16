@@ -378,10 +378,9 @@ async def test_preserve_evidence_isolates_mutating_callback_unless_readonly(monk
     fitted = await mgr.get_messages_for_request(provider=provider())
     assert all("CORRUPTED" not in str(m.get("content", "")) for m in fitted)
 
-    # Read-only callback opts out of the extra deepcopy before preserve_evidence.
-    mgr_ro = context()
-    await mgr_ro.set_messages(copy.deepcopy(original))
+    # Test through mount_boundary() with plain async functions (never AsyncMock).
     calls = {"default": 0, "readonly": 0}
+    active = {"mode": "default"}
     real_deepcopy = copy.deepcopy
 
     def counting_deepcopy(obj, *a, **kw):
@@ -389,15 +388,42 @@ async def test_preserve_evidence_isolates_mutating_callback_unless_readonly(monk
         return real_deepcopy(obj, *a, **kw)
 
     monkeypatch.setattr(boundary_mod.copy, "deepcopy", counting_deepcopy)
-    active = {"mode": "default"}
-    mgr_def = context()
-    await mgr_def.set_messages(copy.deepcopy(original))
-    mgr_def.preserve_evidence = AsyncMock(return_value=[])
-    await mgr_def.get_messages_for_request(provider=provider())
+
+    async def mount_with(cb):
+        mounted = {}
+        caps = {
+            "context.checkpoint_identity": lambda: copy.deepcopy(IDENTITY),
+            "context.preserve_evidence": cb,
+        }
+
+        async def accept(name, item):
+            mounted[name] = item
+
+        host = SimpleNamespace(
+            mount=accept,
+            hooks=None,
+            get_capability=caps.get,
+            register_capability=lambda name, value: caps.__setitem__(name, value),
+            register_contributor=lambda *args: None,
+        )
+        await mount_boundary(host, copy.deepcopy(CONFIG))
+        return mounted["context"]
+
+    async def plain_default(msgs):
+        return []
+
+    async def plain_readonly(msgs):
+        return []
+
+    plain_readonly.readonly_messages = True
+
+    active["mode"] = "default"
+    mounted_default = await mount_with(plain_default)
+    await mounted_default.set_messages(copy.deepcopy(original))
+    await mounted_default.get_messages_for_request(provider=provider())
 
     active["mode"] = "readonly"
-    ro_cb = AsyncMock(return_value=[])
-    ro_cb.readonly_messages = True
-    mgr_ro.preserve_evidence = ro_cb
-    await mgr_ro.get_messages_for_request(provider=provider())
+    mounted_readonly = await mount_with(plain_readonly)
+    await mounted_readonly.set_messages(copy.deepcopy(original))
+    await mounted_readonly.get_messages_for_request(provider=provider())
     assert calls["readonly"] < calls["default"]
