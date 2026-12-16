@@ -113,6 +113,35 @@ def test_conservative_tokens_strips_images_nested_inside_tool_result_content():
     assert count == 1
     assert len(str(sanitized)) < 1000
 
+    # ToolResultBlock in Amplifier carries payload in `output` as well as `content`
+    dumped_output = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_call_id": "call_2",
+                        "output": [
+                            {"type": "text", "text": "screenshot captured"},
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": "Q" * 1_000_000,
+                                },
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    sanitized_out, count_out = _strip_media_payloads(dumped_output)
+    assert count_out == 1
+    assert len(str(sanitized_out)) < 1000
+
 
 @pytest.mark.asyncio
 async def test_hard_fit_allows_estimate_provider_with_large_base64_screenshots():

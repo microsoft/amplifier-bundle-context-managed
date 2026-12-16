@@ -37,14 +37,18 @@ def _strip_media_in_content_list(parts):
             images += 1
             new_parts.append({**part, "image_url": "<image_url>"})
             changed = True
-        elif btype == "tool_result" and isinstance(part.get("content"), list):
-            nested_parts, nested_imgs, nested_changed = _strip_media_in_content_list(part["content"])
-            images += nested_imgs
-            if nested_changed:
-                new_parts.append({**part, "content": nested_parts})
-                changed = True
-            else:
-                new_parts.append(part)
+        elif btype == "tool_result":
+            part_copy = None
+            for field in ("content", "output"):
+                if isinstance(part.get(field), list):
+                    nested_parts, nested_imgs, nested_changed = _strip_media_in_content_list(part[field])
+                    images += nested_imgs
+                    if nested_changed:
+                        if part_copy is None:
+                            part_copy = dict(part)
+                        part_copy[field] = nested_parts
+                        changed = True
+            new_parts.append(part_copy if part_copy is not None else part)
         else:
             new_parts.append(part)
     return (new_parts if changed else parts), images, changed
