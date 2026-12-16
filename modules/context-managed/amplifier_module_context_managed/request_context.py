@@ -9,11 +9,63 @@ from amplifier_module_context_simple import SimpleContextManager
 from .summary import request_fits, public_messages
 
 
+_IMAGE_TOKEN_ALLOWANCE = 2048
+
+
+def _strip_media_payloads(value):
+    """Return (sanitized_value, image_count) with raw base64 image data omitted.
+
+    Base64 image strings can be megabytes long and are tokenized as vision
+    patches rather than 1 UTF-8 byte per token. Replacing raw image bytes with
+    a bounded per-image allowance prevents multi-megabyte screenshots from
+    triggering false multi-million-token budget failures on estimate-only
+    providers while keeping text/tool accounting strictly conservative.
+    """
+    if isinstance(value, dict):
+        btype = value.get("type")
+        if btype == "image" and isinstance(value.get("source"), dict):
+            src = value["source"]
+            if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                clean_src = {**src, "data": "<image_data>"}
+                return {**value, "source": clean_src}, 1
+            return value, 1
+        if btype == "image_url" and "image_url" in value:
+            return {"type": "image_url"}, 1
+        out = {}
+        images = 0
+        changed = False
+        for k, v in value.items():
+            nv, nimg = _strip_media_payloads(v)
+            images += nimg
+            if nv is not v:
+                changed = True
+            out[k] = nv
+        return (out if changed else value), images
+    if isinstance(value, list):
+        out = []
+        images = 0
+        changed = False
+        for item in value:
+            ni, nimg = _strip_media_payloads(item)
+            images += nimg
+            if ni is not item:
+                changed = True
+            out.append(ni)
+        return (out if changed else value), images
+    return value, 0
+
+
 def conservative_tokens(request):
     # Include structured tool arguments, tools and overlays when no authoritative
-    # count exists. This is a labelled conservative bound, not a provider count.
-    return len(json.dumps(request.model_dump(mode="json", exclude_none=True),
-                          ensure_ascii=False).encode()) + 16 * len(request.messages)
+    # count exists. Strip raw base64 image bytes so screenshots use a bounded
+    # per-image allowance rather than 1 token per base64 byte.
+    dumped = request.model_dump(mode="json", exclude_none=True)
+    sanitized, image_count = _strip_media_payloads(dumped)
+    return (
+        len(json.dumps(sanitized, ensure_ascii=False).encode())
+        + 16 * len(request.messages)
+        + image_count * _IMAGE_TOKEN_ALLOWANCE
+    )
 
 
 class RequestContext(SimpleContextManager):

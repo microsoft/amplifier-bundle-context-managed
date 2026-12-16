@@ -90,11 +90,27 @@ def after_response(context, provider, retain_contents, input_tokens, output_toke
 
 def schedule(context, provider, count_view, retain_contents, *, anticipated_prompt_tokens=0,
              writer_current=None, waiting=False):
+    selected_model = getattr(provider, "default_model", None)
+    provider_name = getattr(provider, "name", type(provider).__name__)
+    checkpoint_now = context._checkpoint_state()
+    backoff = getattr(context, "_maintenance_failure_backoff", None)
+    in_backoff = False
+    if isinstance(backoff, dict):
+        same_scope = (
+            backoff.get("provider") == provider_name
+            and backoff.get("model") == selected_model
+            and backoff.get("checkpoint") == digest(checkpoint_now)
+        )
+        if same_scope and context.revision < backoff.get("until_revision", 0):
+            in_backoff = True
+        elif not same_scope:
+            context._maintenance_failure_backoff = None
     reason = ("unsupported" if not context.requires_measured_foreground else
               "not_requested" if not (context._maintenance_requested or anticipated_prompt_tokens) else
               "already_running" if context._maintenance_task is not None else
               "context_locked" if context.lock.locked() else
               "revision_already_attempted" if context._maintenance_revision == context.revision else
+              "failure_backoff" if in_backoff else
               "transition_pending" if context._ordinary_transition is not None else
               "unconfirmed_paid_work" if context._foreground_unconfirmed else
               "stopped" if context._is_cancelled and context._is_cancelled() else None)
@@ -214,6 +230,7 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                     raise
             observation.row["checkpointPublished"] = True
             observation.row["checkpointSaved"] = context.persist_checkpoint is not None
+            context._maintenance_failure_backoff = None
             observation.phase("preparing")
             return True
 
@@ -247,6 +264,33 @@ def schedule(context, provider, count_view, retain_contents, *, anticipated_prom
                            "installed" if observation.row["checkpointPublished"] else "no_checkpoint",
                            error, worker.last_budget if worker is not None else None)
         if error is not None:
+            # Record bounded exponential revision backoff on repeated non-retryable
+            # background failures (e.g. native_measurement_unavailable, InvalidRequestError,
+            # native_no_reduction) so broken endpoints never spin 100+ times on every turn.
+            # native_input_oversized uses _foreground_native_refusal for 0-cost refusal.
+            err_code = getattr(error, "code", type(error).__name__)
+            retryable = getattr(error, "retryable", False)
+            if not retryable and err_code != "native_input_oversized":
+                prev = getattr(context, "_maintenance_failure_backoff", None)
+                ckpt_digest = digest(checkpoint)
+                same = (
+                    isinstance(prev, dict)
+                    and prev.get("provider") == provider_name
+                    and prev.get("model") == selected
+                    and prev.get("checkpoint") == ckpt_digest
+                )
+                fail_count = (prev.get("count", 0) + 1) if same else 1
+                # Engage backoff starting on the 2nd consecutive failure so
+                # single-retry dedup tests still run normally while storms stop.
+                step = min(32, 4 * (2 ** min(fail_count - 2, 3))) if fail_count >= 2 else 0
+                context._maintenance_failure_backoff = {
+                    "code": err_code,
+                    "provider": provider_name,
+                    "model": selected,
+                    "checkpoint": ckpt_digest,
+                    "count": fail_count,
+                    "until_revision": context.revision + step,
+                }
             # The bounded public diagnostic keeps the reason without exposing
             # arbitrary exception text or making observer I/O own settlement.
             logging.getLogger(__name__).info("Settled compaction deferred (%s)", type(error).__name__)
