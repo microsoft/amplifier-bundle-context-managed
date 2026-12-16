@@ -92,6 +92,7 @@ class BoundaryContextManager:
         self._maintenance_revision = None
         self._maintenance_requested = False
         self._maintenance_waiting = False
+        self._maintenance_failure_backoff = None
         self._continuation_ranges = ()
         self._continuation_authoritative = False
         self._continuation_selection = None
@@ -1312,8 +1313,19 @@ class BoundaryContextManager:
                             if native_draft is not None:
                                 request = await native_draft.fit(request, provider, 2 * budget, check_summary_contract)
                             try:
-                                request_digest = digest(request.model_dump(mode="json"))
-                                if held and refusal["counted"] and refusal["request"] == request_digest:
+                                request_json = request.model_dump(mode="json")
+                                request_digest = digest(request_json)
+                                request_bytes = len(json.dumps(request_json, ensure_ascii=False).encode("utf-8"))
+                                if held and refusal["counted"] and (
+                                    refusal["request"] == request_digest
+                                    or (
+                                        self._settled_maintenance
+                                        and isinstance(refusal.get("message_count"), int)
+                                        and isinstance(refusal.get("request_bytes"), int)
+                                        and len(request.messages) >= refusal["message_count"]
+                                        and request_bytes >= refusal["request_bytes"]
+                                    )
+                                ):
                                     raise self._native_oversized()
                                 fits, compact_budget = await request_fits(provider, request)
                                 check_summary_contract()
@@ -1339,6 +1351,8 @@ class BoundaryContextManager:
                                         "provider": owner, "scope": copy.deepcopy(refusal_scope),
                                         "checkpoint": digest(summary_state), "counted": counted,
                                         "request": request_digest, "source_revision": source_revision,
+                                        "message_count": len(request.messages),
+                                        "request_bytes": request_bytes,
                                     }
                                     raise self._native_oversized()
                                 if held:

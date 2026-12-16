@@ -9,11 +9,94 @@ from amplifier_module_context_simple import SimpleContextManager
 from .summary import request_fits, public_messages
 
 
+_IMAGE_TOKEN_ALLOWANCE = 2048
+
+
+def _strip_media_in_content_list(parts):
+    """Strip raw base64 media payloads from a recognized content block list."""
+    new_parts = []
+    images = 0
+    changed = False
+    for part in parts:
+        if not isinstance(part, dict):
+            new_parts.append(part)
+            continue
+        btype = part.get("type")
+        if not isinstance(btype, str):
+            new_parts.append(part)
+            continue
+        if btype == "image" and isinstance(part.get("source"), dict):
+            images += 1
+            src = part["source"]
+            if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                changed = True
+            else:
+                new_parts.append(part)
+        elif btype in {"image_url", "input_image"} and "image_url" in part:
+            images += 1
+            new_parts.append({**part, "image_url": "<image_url>"})
+            changed = True
+        elif btype == "tool_result":
+            part_copy = None
+            for field in ("content", "output"):
+                if isinstance(part.get(field), list):
+                    nested_parts, nested_imgs, nested_changed = _strip_media_in_content_list(part[field])
+                    images += nested_imgs
+                    if nested_changed:
+                        if part_copy is None:
+                            part_copy = dict(part)
+                        part_copy[field] = nested_parts
+                        changed = True
+            new_parts.append(part_copy if part_copy is not None else part)
+        else:
+            new_parts.append(part)
+    return (new_parts if changed else parts), images, changed
+
+
+def _strip_media_payloads(dumped_request):
+    """Return (sanitized_request, image_count) stripping raw base64 media ONLY in message content blocks.
+
+    Restricts stripping strictly to recognized media blocks inside top-level
+    ``messages[*].content`` lists (and nested ``tool_result.content`` block
+    lists, never recursing into tool arguments, tool schemas, or arbitrary
+    dicts) and preserves any unrelated sibling keys.
+    """
+    if not isinstance(dumped_request, dict):
+        return dumped_request, 0
+    messages = dumped_request.get("messages")
+    if not isinstance(messages, list):
+        return dumped_request, 0
+    new_messages = []
+    images = 0
+    changed = False
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            new_messages.append(msg)
+            continue
+        new_parts, msg_imgs, msg_changed = _strip_media_in_content_list(msg["content"])
+        images += msg_imgs
+        if msg_changed:
+            changed = True
+            new_messages.append({**msg, "content": new_parts})
+        else:
+            new_messages.append(msg)
+    if not changed:
+        return dumped_request, images
+    return {**dumped_request, "messages": new_messages}, images
+
+
 def conservative_tokens(request):
     # Include structured tool arguments, tools and overlays when no authoritative
-    # count exists. This is a labelled conservative bound, not a provider count.
-    return len(json.dumps(request.model_dump(mode="json", exclude_none=True),
-                          ensure_ascii=False).encode()) + 16 * len(request.messages)
+    # count exists. Strip raw base64 image bytes inside message content blocks so
+    # screenshots use a bounded per-image allowance rather than 1 token per base64 byte.
+    dumped = request.model_dump(mode="json", exclude_none=True)
+    sanitized, image_count = _strip_media_payloads(dumped)
+    return (
+        len(json.dumps(sanitized, ensure_ascii=False).encode())
+        + 16 * len(request.messages)
+        + image_count * _IMAGE_TOKEN_ALLOWANCE
+    )
 
 
 class RequestContext(SimpleContextManager):
