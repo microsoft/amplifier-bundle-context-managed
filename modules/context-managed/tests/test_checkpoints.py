@@ -358,3 +358,46 @@ async def test_default_mount_restores_old_explicit_boundary_checkpoint(selection
     assert new.restore_checkpoint(record, IDENTITY)["status"] == "restored"
     assert new.summary == old.summary
     assert await new.get_messages() == messages()
+
+
+@pytest.mark.asyncio
+async def test_preserve_evidence_isolates_mutating_callback_unless_readonly(monkeypatch):
+    import amplifier_module_context_managed.boundary as boundary_mod
+
+    # Default callback mutating nested message content must NOT corrupt the fitted request.
+    mgr = context()
+    original = messages()
+    await mgr.set_messages(copy.deepcopy(original))
+
+    async def mutating_callback(msgs):
+        for msg in msgs:
+            msg["content"] = "CORRUPTED"
+        return []
+
+    mgr.preserve_evidence = mutating_callback
+    fitted = await mgr.get_messages_for_request(provider=provider())
+    assert all("CORRUPTED" not in str(m.get("content", "")) for m in fitted)
+
+    # Read-only callback opts out of the extra deepcopy before preserve_evidence.
+    mgr_ro = context()
+    await mgr_ro.set_messages(copy.deepcopy(original))
+    calls = {"default": 0, "readonly": 0}
+    real_deepcopy = copy.deepcopy
+
+    def counting_deepcopy(obj, *a, **kw):
+        calls[active["mode"]] += 1
+        return real_deepcopy(obj, *a, **kw)
+
+    monkeypatch.setattr(boundary_mod.copy, "deepcopy", counting_deepcopy)
+    active = {"mode": "default"}
+    mgr_def = context()
+    await mgr_def.set_messages(copy.deepcopy(original))
+    mgr_def.preserve_evidence = AsyncMock(return_value=[])
+    await mgr_def.get_messages_for_request(provider=provider())
+
+    active["mode"] = "readonly"
+    ro_cb = AsyncMock(return_value=[])
+    ro_cb.readonly_messages = True
+    mgr_ro.preserve_evidence = ro_cb
+    await mgr_ro.get_messages_for_request(provider=provider())
+    assert calls["readonly"] < calls["default"]
