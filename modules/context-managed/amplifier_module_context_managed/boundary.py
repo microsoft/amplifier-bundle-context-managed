@@ -385,7 +385,7 @@ class BoundaryContextManager:
         # ineligible again. Both human instructions are carried verbatim.
         # Keep the latest four complete exchanges across these adjacent turns.
         recent_turns = turns[-1:]
-        if self._settled_maintenance and self.config.get("archive_recovery"):
+        if self.config.get("archive_recovery") or (self.summary and self.summary[0] > end):
             recent_turns = turns[-2:]
         recent = [pair for pair in settled if recent_turns and pair[0] > recent_turns[0]]
         if len(recent) > 4:
