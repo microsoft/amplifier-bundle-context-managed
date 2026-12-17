@@ -367,3 +367,91 @@ async def test_settled_native_carries_saved_portable_work(outcome):
     assert model.compact_context.await_count == (0 if outcome == "changed-parts" else 1)
     model.complete.assert_not_awaited()
     assert await ctx.get_messages() == original
+
+
+@pytest.mark.asyncio
+async def test_short_followup_keeps_previous_tool_run_eligible_for_foreground_compaction():
+    """A short follow-up turn must not regress foreground boundary eligibility behind a prior long tool run."""
+    rows = long_history()
+    # Add 3 tool exchanges in the follow-up turn (fewer than 4, mirroring the live Qwen4 failure).
+    for idx in range(3):
+        rows.extend(exchange(f"followup-{idx}", size=1200))
+
+    # 1) With archive_recovery=True, foreground _boundary keeps the last 4 exchanges across both turns.
+    ctx = await manager(rows, compaction_schedule="after_turn", archive_recovery=True)
+    assert ctx._settled_maintenance is False
+    boundary = ctx._boundary(rows, [])
+    # Last exchange of prior turn (119) + 3 exchanges of follow-up = 4 exchanges verbatim; 0..118 eligible.
+    assert boundary > rows.index(rows[-8]) - 10
+    assert rows[boundary:] == exchange("119", size=800) + [rows[242]] + [
+        row for idx in range(3) for row in exchange(f"followup-{idx}", size=1200)
+    ]
+    assert ctx._carry(rows) == [rows[1], rows[242]]
+
+    # 2) Even with archive_recovery=False, an existing mid-turn checkpoint in turns[-2] must not regress.
+    ctx_no_archive = await manager(rows, compaction_schedule="after_turn", archive_recovery=False)
+    prior_checkpoint = 40
+    ctx_no_archive.summary = (prior_checkpoint, "Earlier checkpoint from long turn")
+    assert ctx_no_archive._boundary(rows, []) > prior_checkpoint
+
+
+@pytest.mark.asyncio
+async def test_foreground_overflow_recovers_after_short_followup_with_large_tool_result():
+    """End-to-end non-measured foreground overflow after a short follow-up compacts the prior turn's tail."""
+    rows = [
+        {"role": "system", "content": "Required instructions"},
+        {"role": "user", "content": "Initial objective"},
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "Fix them all."},
+    ]
+    for idx in range(25):
+        rows.extend(exchange(f"fix-{idx}", size=900))
+    rows.append({"role": "user", "content": "Ok, have them reviewed again."})
+    # 3 follow-up exchanges including one large tool result that pushes the post-checkpoint tail over limit.
+    rows.extend(exchange("rev-0", size=60))
+    rows.extend(exchange("rev-1", size=12000))
+    rows.extend(exchange("rev-2", size=1500))
+
+    ctx = await manager(rows, compaction_schedule="after_turn", archive_recovery=True)
+    # Simulate a checkpoint previously saved mid-way through "Fix them all."
+    prior_checkpoint = 14
+    ctx.summary = (prior_checkpoint, "Prior summary through fix-4")
+    ctx.summary_identity = {"provider": "test-local", "model": "local-model"}
+
+    class _LocalOverflowProvider(Provider):
+        name = "test-local"
+        default_model = "local-model"
+
+        def get_info(self):
+            # Intentionally omit request_budget:provider_count to exercise the non-measured boundary.py:1932 path.
+            return {"defaults": {"model": self.default_model, "context_window": 200000, "max_output_tokens": 32768}}
+
+        async def complete(self, request, **kwargs):
+            self.summaries += 1
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="Compacted summary of prior fix turn.")],
+                usage={"input_tokens": 500, "output_tokens": 40, "total_tokens": 540},
+            )
+
+        def request_budget(self, request, *, context_estimate, **kwargs):
+            # Real endpoint window is smaller than the unmeasured fallback, rejecting the uncompacted tail
+            # (> 8000 tokens) while admitting the compacted tail once fix-5..fix-23 are summarized.
+            total_chars = sum(len(str(m.content)) for m in request.messages)
+            est_tokens = max(1, total_chars // 3)
+            return {
+                "estimated_input_tokens": est_tokens,
+                "input_limit_tokens": 8000,
+                "max_output_tokens": 2048,
+                "context_token_budget": 8000,
+                "measurement": {
+                    "kind": "provider_count",
+                    "source": "fixture.tokenize",
+                    "input_tokens": est_tokens,
+                },
+            }
+
+    provider = _LocalOverflowProvider()
+    fitted = await ctx.get_messages_for_request_retaining(retain_contents=[], provider=provider, hard_fit=False)
+    assert provider.summaries >= 1
+    assert ctx.summary is not None and ctx.summary[0] > prior_checkpoint
+    assert any("Ok, have them reviewed again." in str(m.get("content", "")) for m in fitted)
