@@ -22,7 +22,7 @@ from .working_history import reference_settled_results, select_window, settled_r
 from .checkpoint import digest
 from .prefix_digest import PrefixDigest
 from .measurement import RequestMeasurement, estimate_pressure, measured_limit, supports_native_for, transient_count_unavailable
-from .summary import (SummaryInputTooLarge, add_usage, public_messages, request_fits,
+from .summary import (SummaryInputTooLarge, add_usage, public_messages, refresh_provider_metadata, request_fits,
                       summary_parts, summary_config, summary_prompt, summary_request)
 
 
@@ -523,16 +523,12 @@ class BoundaryContextManager:
         """Prefer one measured request; commit only after the entire prefix."""
         from amplifier_core.llm_errors import ContextLengthError
 
-        # Providers without exact preflight still advertise a context budget.
-        # One source character per token is deliberately conservative; an
-        # authoritative overflow below causes further splitting, never replay.
-        limit = self._summary_source_limit(summarizer)
         # Ordinary portable preparation consumes a finite source prefix. Only
         # an explicit caller limit pauses that work; journal reservations still
         # own their existing budget (the default here is informational there).
         max_calls = (int(self.config["summary_max_calls"])
                      if "summary_max_calls" in self.config else (16 if journal else None))
-        if limit < 256 or (max_calls is not None and max_calls < 1):
+        if max_calls is not None and max_calls < 1:
             raise ValueError("Summary source limit and call limit must be positive")
         # A character cap caused million-token providers to summarize fitting
         # histories in several serial calls. Preflight the whole actual request
@@ -546,6 +542,11 @@ class BoundaryContextManager:
                              getattr(summarizer, "default_model", None))
         resolved_config, provider_info = (resolved_options if resolved_options is not None else
             await summary_config(summarizer, copy.deepcopy(self.config)))
+        # Compute source partition limit after summary_config() so cold and warm
+        # lazy-metadata providers derive identical partition boundaries.
+        limit = self._summary_source_limit(summarizer)
+        if limit < 256:
+            raise ValueError("Summary source limit and call limit must be positive")
         # Metadata may be asynchronous. Never bind stale output options to a
         # newer cost/configuration contract, even if final installation would
         # reject it: fragment generation and persistence are paid effects too.
@@ -1077,6 +1078,20 @@ class BoundaryContextManager:
             pressure_tokens = measured_tokens
             if measured_tokens is not None:
                 measurement_kind = "provider_count"
+        refresher = getattr(provider, "refresh_model_metadata", None) if provider is not None else None
+        if token_budget is None and input_limit is None and callable(refresher):
+            needs_refresh = True
+            getter = getattr(provider, "get_info", None)
+            if callable(getter):
+                peek = getter()
+                if not inspect.isawaitable(peek):
+                    peek_defaults = peek.get("defaults", {}) if isinstance(peek, dict) else getattr(peek, "defaults", {})
+                    if isinstance(peek_defaults, dict) and type(peek_defaults.get("context_window")) is int and peek_defaults["context_window"] > 0:
+                        needs_refresh = False
+                elif inspect.iscoroutine(peek):
+                    peek.close()
+            if needs_refresh:
+                await refresh_provider_metadata(provider, getattr(provider, "default_model", None))
         if revision != self.revision:
             raise RuntimeError("History changed during request preparation")
         check_request_contract()

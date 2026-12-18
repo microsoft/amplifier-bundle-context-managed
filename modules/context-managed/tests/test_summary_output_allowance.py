@@ -355,3 +355,233 @@ async def test_legacy_unbound_partial_progress_is_refused_without_automatic_reco
         await cold._prepare(replacement, None, [])
     assert replacement.calls == [] and replacement.counts == []
     assert cold.summary is None and cold._restored_progress == before
+
+
+@pytest.mark.asyncio
+async def test_cold_lazy_metadata_provider_refreshes_before_freezing_summary_allowance():
+    state = {"probed": False, "refreshes": 0}
+    model = provider(131072, 32768, finish="end_turn")
+
+    def lazy_get_info():
+        defaults = {"model": "large"}
+        if state["probed"]:
+            defaults["context_window"] = 131072
+            defaults["max_output_tokens"] = 32768
+        return SimpleNamespace(defaults=defaults, capabilities=[])
+
+    async def refresh_model_metadata(model_name=None):
+        state["refreshes"] += 1
+        state["probed"] = True
+
+    model.get_info = lazy_get_info
+    model.refresh_model_metadata = refresh_model_metadata
+
+    context = await manager(max_tokens=None)
+    # Remove explicit max_tokens so _calculate_budget uses provider metadata.
+    context.config.pop("max_tokens", None)
+    await context._prepare(model, None, [])
+
+    assert state["refreshes"] == 1
+    assert model.calls and {row["max_output_tokens"] for row in model.calls} == {32768}
+    assert {row["reasoning_effort"] for row in model.calls} == {"low"}
+    assert context.last_budget["semantic_policy_budget"] < 200000
+    assert context.summary is not None
+
+
+@pytest.mark.asyncio
+async def test_summary_config_refresh_failure_falls_back_conservatively_and_cancellation_propagates():
+    model = provider(finish="end_turn")
+    model.get_info = lambda: SimpleNamespace(defaults={"model": "large"}, capabilities=[])
+
+    async def failing_refresh(model_name=None):
+        raise RuntimeError("endpoint temporarily offline")
+
+    model.refresh_model_metadata = failing_refresh
+    resolved, _ = await summary_config(model, {})
+    assert resolved["summary_max_output_tokens"] == 8192
+    assert resolved["summary_output_reserve"] == 8192
+
+    # Explicit summary_max_output_tokens skips refresh completely.
+    called = []
+    model.refresh_model_metadata = lambda m=None: called.append(m)
+    resolved_explicit, _ = await summary_config(model, {"summary_max_output_tokens": 16384})
+    assert resolved_explicit["summary_max_output_tokens"] == 16384
+    assert called == []
+
+    # CancelledError must never be swallowed.
+    async def cancelled_refresh(model_name=None):
+        raise asyncio.CancelledError()
+
+    model.refresh_model_metadata = cancelled_refresh
+    with pytest.raises(asyncio.CancelledError):
+        await summary_config(model, {})
+
+
+@pytest.mark.asyncio
+async def test_contract_change_during_refresh_model_metadata_aborts_before_dispatch():
+    context, model = await manager(), provider(131072, 32768, finish="end_turn")
+    entered, release = asyncio.Event(), asyncio.Event()
+    state = {"probed": False}
+
+    def lazy_get_info():
+        defaults = {"model": model.default_model}
+        if state["probed"]:
+            defaults["context_window"] = 131072
+            defaults["max_output_tokens"] = 32768
+        return SimpleNamespace(defaults=defaults, capabilities=[])
+
+    async def slow_refresh(model_name=None):
+        entered.set()
+        await release.wait()
+        state["probed"] = True
+
+    model.get_info = lazy_get_info
+    model.refresh_model_metadata = slow_refresh
+    original = await context.get_messages()
+    task = asyncio.create_task(context._summarize(model, original, context.revision,
+        {"calls": 0}, fingerprint="fixture",
+        source_revision={"messages": len(original), "sha256": digest(original)}, identity=IDENTITY))
+    await entered.wait()
+    model.default_model = "changed-model"
+    release.set()
+    with pytest.raises(RuntimeError, match="Summary contract changed"):
+        await task
+    assert not model.calls and not model.counts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm_first", [False, True])
+@pytest.mark.parametrize(
+    "underlying_model,selected_model,selection_cap,expected_cap",
+    [
+        # Underlying default is large (131K/32K), selected model is smaller (65K/8K): MUST NOT inherit 32K.
+        ("large-default", "small-selected", None, 8192),
+        # Underlying default is large (131K/32K), selected model is unknown: MUST NOT inherit 32K.
+        ("large-default", "unknown-selected", None, 8192),
+        # Underlying default is small (32K/8K), selected model is large (131K/32K): promotes cleanly via model-bound metadata.
+        ("small-default", "large-selected", None, 32768),
+        # Explicit selection foreground max_output_tokens cap still clamps promoted large model.
+        ("small-default", "large-selected", 4096, 4096),
+    ],
+)
+async def test_selected_provider_wrapper_uses_model_bound_metadata_never_borrowing_default_model_limits(
+    warm_first, underlying_model, selected_model, selection_cap, expected_cap
+):
+    catalog = {
+        "large-default": (131072, 32768),
+        "small-selected": (65536, 8192),
+        "small-default": (32768, 8192),
+        "large-selected": (131072, 32768),
+    }
+
+    class UnderlyingProvider:
+        def __init__(self, default_model):
+            self.name = "chat-completions"
+            self.default_model = default_model
+            self.probed = warm_first
+
+        def get_info(self):
+            defaults = {"model": self.default_model}
+            if self.probed and self.default_model in catalog:
+                cw, mo = catalog[self.default_model]
+                defaults["context_window"] = cw
+                defaults["max_output_tokens"] = mo
+            return SimpleNamespace(defaults=defaults, capabilities=[])
+
+        async def refresh_model_metadata(self, model=None):
+            self.probed = True
+            target = model or self.default_model
+            cw, mo = catalog.get(target, (None, None))
+            return {"model": target, "context_window": cw, "max_output_tokens": mo}
+
+    class SelectedWrapper:
+        def __init__(self, original, selection):
+            self.original = original
+            self.selection = selection
+
+        def __getattr__(self, name):
+            if name == "default_model" and self.selection.get("model"):
+                return self.selection["model"]
+            return getattr(self.original, name)
+
+        def get_info(self):
+            info = self.original.get_info()
+            overrides = {k: self.selection[k] for k in ("model", "max_output_tokens") if k in self.selection}
+            return SimpleNamespace(defaults={**info.defaults, **overrides}, capabilities=list(info.capabilities))
+
+    selection = {"model": selected_model}
+    if selection_cap is not None:
+        selection["max_output_tokens"] = selection_cap
+    wrapped = SelectedWrapper(UnderlyingProvider(underlying_model), selection)
+
+    resolved, _ = await summary_config(wrapped, {})
+    assert resolved["summary_max_output_tokens"] == expected_cap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_outcome", ["timeout", "none", "error"])
+async def test_selection_output_cap_preserved_even_when_refresh_fails_or_returns_none(refresh_outcome):
+    class FailingUnderlying:
+        name = "chat-completions"
+        default_model = "large-default"
+
+        def get_info(self):
+            return SimpleNamespace(
+                defaults={"model": self.default_model, "context_window": 131072, "max_output_tokens": 32768},
+                capabilities=[],
+            )
+
+        async def refresh_model_metadata(self, model=None):
+            if refresh_outcome == "timeout":
+                raise TimeoutError("timed out")
+            if refresh_outcome == "error":
+                raise RuntimeError("offline")
+            return None
+
+    class SelectedWrapper:
+        def __init__(self, original, selection):
+            self.original = original
+            self.selection = selection
+
+        def __getattr__(self, name):
+            if name == "default_model" and self.selection.get("model"):
+                return self.selection["model"]
+            return getattr(self.original, name)
+
+        def get_info(self):
+            info = self.original.get_info()
+            overrides = {k: self.selection[k] for k in ("model", "max_output_tokens") if k in self.selection}
+            return SimpleNamespace(defaults={**info.defaults, **overrides}, capabilities=list(info.capabilities))
+
+    wrapped = SelectedWrapper(FailingUnderlying(), {"model": "small-selected", "max_output_tokens": 4096})
+    resolved, _ = await summary_config(wrapped, {})
+    assert resolved["summary_max_output_tokens"] == 4096
+    # Explicit summary override still wins over foreground selection cap.
+    explicit, _ = await summary_config(wrapped, {"summary_max_output_tokens": 16384})
+    assert explicit["summary_max_output_tokens"] == 16384
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["history", "cancel"])
+async def test_prepare_refresh_guard_aborts_on_concurrent_change_or_cancel(change):
+    context, model = await manager(), provider(131072, 32768, finish="end_turn")
+    context.config.pop("max_tokens", None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    model.get_info = lambda: SimpleNamespace(defaults={"model": "large"}, capabilities=[])
+
+    async def slow_refresh(model_name=None):
+        entered.set()
+        await release.wait()
+        return {"model": "large", "context_window": 131072, "max_output_tokens": 32768}
+
+    model.refresh_model_metadata = slow_refresh
+    task = asyncio.create_task(context._prepare(model, None, []))
+    await entered.wait()
+    if change == "history":
+        await context.add_message({"role": "user", "content": "concurrent change"})
+    else:
+        task.cancel()
+    release.set()
+    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+        await task
+    assert not model.calls and not model.counts
