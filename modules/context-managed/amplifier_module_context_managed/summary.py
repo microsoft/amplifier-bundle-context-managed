@@ -102,15 +102,20 @@ async def summary_config(provider, config):
     model = config.get("summarization_model") or getattr(provider, "default_model", None)
     # Ignore an explicitly different model. Equality is only advisory: wrappers
     # may overlay model/output defaults while retaining an inherited window.
-    overlaid_other_model = isinstance(model, str) and _selection_overrides_underlying_model(provider, model)
+    refresher = getattr(provider, "refresh_model_metadata", None)
+    has_refresher = callable(refresher)
+    overlaid_other_model = (
+        has_refresher
+        and isinstance(model, str)
+        and _selection_overrides_underlying_model(provider, model)
+    )
     bound = isinstance(model, str) and defaults.get("model") == model and not overlaid_other_model
     window, output = (defaults.get("context_window"), defaults.get("max_output_tokens")) if bound else (None, None)
     # A lazy-probing provider (e.g. local OpenAI-compatible endpoints) may not
     # have discovered model limits yet on a cold worker, or a selection wrapper
     # may have overlaid another model onto the underlying default's get_info().
     # Ask for explicitly model-bound limits before choosing the implicit allowance.
-    refresher = getattr(provider, "refresh_model_metadata", None)
-    if explicit is None and (window is None or output is None) and callable(refresher):
+    if explicit is None and has_refresher and (window is None or output is None):
         refreshed_meta = await refresh_provider_metadata(provider, model)
         info, defaults = await _read_provider_info(provider)
         model = config.get("summarization_model") or getattr(provider, "default_model", None)
@@ -118,9 +123,6 @@ async def summary_config(provider, config):
         if isinstance(refreshed_meta, dict) and isinstance(model, str) and refreshed_meta.get("model") == model:
             window = refreshed_meta.get("context_window")
             output = refreshed_meta.get("max_output_tokens")
-            sel_cap = _selection_output_cap(provider)
-            if sel_cap is not None:
-                output = min(output, sel_cap) if type(output) is int and output > 0 else sel_cap
         elif not overlaid_other_model:
             bound = isinstance(model, str) and defaults.get("model") == model
             window, output = (defaults.get("context_window"), defaults.get("max_output_tokens")) if bound else (None, None)
@@ -128,6 +130,10 @@ async def summary_config(provider, config):
             # Never inherit another model's limits through a selection overlay.
             window, output = (None, None)
     output = output if type(output) is int and output > 0 else None
+    if explicit is None:
+        sel_cap = _selection_output_cap(provider)
+        if sel_cap is not None:
+            output = min(output, sel_cap) if output is not None else sel_cap
     large = type(window) is int and window >= 131072 and output is not None and output >= 32768
     allowance = explicit if explicit is not None else (32768 if large else 8192)
     if explicit is None and output is not None:

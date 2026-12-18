@@ -519,6 +519,49 @@ async def test_selected_provider_wrapper_uses_model_bound_metadata_never_borrowi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_outcome", ["timeout", "none", "error"])
+async def test_selection_output_cap_preserved_even_when_refresh_fails_or_returns_none(refresh_outcome):
+    class FailingUnderlying:
+        name = "chat-completions"
+        default_model = "large-default"
+
+        def get_info(self):
+            return SimpleNamespace(
+                defaults={"model": self.default_model, "context_window": 131072, "max_output_tokens": 32768},
+                capabilities=[],
+            )
+
+        async def refresh_model_metadata(self, model=None):
+            if refresh_outcome == "timeout":
+                raise TimeoutError("timed out")
+            if refresh_outcome == "error":
+                raise RuntimeError("offline")
+            return None
+
+    class SelectedWrapper:
+        def __init__(self, original, selection):
+            self.original = original
+            self.selection = selection
+
+        def __getattr__(self, name):
+            if name == "default_model" and self.selection.get("model"):
+                return self.selection["model"]
+            return getattr(self.original, name)
+
+        def get_info(self):
+            info = self.original.get_info()
+            overrides = {k: self.selection[k] for k in ("model", "max_output_tokens") if k in self.selection}
+            return SimpleNamespace(defaults={**info.defaults, **overrides}, capabilities=list(info.capabilities))
+
+    wrapped = SelectedWrapper(FailingUnderlying(), {"model": "small-selected", "max_output_tokens": 4096})
+    resolved, _ = await summary_config(wrapped, {})
+    assert resolved["summary_max_output_tokens"] == 4096
+    # Explicit summary override still wins over foreground selection cap.
+    explicit, _ = await summary_config(wrapped, {"summary_max_output_tokens": 16384})
+    assert explicit["summary_max_output_tokens"] == 16384
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["history", "cancel"])
 async def test_prepare_refresh_guard_aborts_on_concurrent_change_or_cancel(change):
     context, model = await manager(), provider(131072, 32768, finish="end_turn")
