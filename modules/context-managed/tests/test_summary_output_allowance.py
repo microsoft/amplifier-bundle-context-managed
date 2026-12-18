@@ -447,3 +447,98 @@ async def test_contract_change_during_refresh_model_metadata_aborts_before_dispa
     with pytest.raises(RuntimeError, match="Summary contract changed"):
         await task
     assert not model.calls and not model.counts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm_first", [False, True])
+@pytest.mark.parametrize(
+    "underlying_model,selected_model,selection_cap,expected_cap",
+    [
+        # Underlying default is large (131K/32K), selected model is smaller (65K/8K): MUST NOT inherit 32K.
+        ("large-default", "small-selected", None, 8192),
+        # Underlying default is large (131K/32K), selected model is unknown: MUST NOT inherit 32K.
+        ("large-default", "unknown-selected", None, 8192),
+        # Underlying default is small (32K/8K), selected model is large (131K/32K): promotes cleanly via model-bound metadata.
+        ("small-default", "large-selected", None, 32768),
+        # Explicit selection foreground max_output_tokens cap still clamps promoted large model.
+        ("small-default", "large-selected", 4096, 4096),
+    ],
+)
+async def test_selected_provider_wrapper_uses_model_bound_metadata_never_borrowing_default_model_limits(
+    warm_first, underlying_model, selected_model, selection_cap, expected_cap
+):
+    catalog = {
+        "large-default": (131072, 32768),
+        "small-selected": (65536, 8192),
+        "small-default": (32768, 8192),
+        "large-selected": (131072, 32768),
+    }
+
+    class UnderlyingProvider:
+        def __init__(self, default_model):
+            self.name = "chat-completions"
+            self.default_model = default_model
+            self.probed = warm_first
+
+        def get_info(self):
+            defaults = {"model": self.default_model}
+            if self.probed and self.default_model in catalog:
+                cw, mo = catalog[self.default_model]
+                defaults["context_window"] = cw
+                defaults["max_output_tokens"] = mo
+            return SimpleNamespace(defaults=defaults, capabilities=[])
+
+        async def refresh_model_metadata(self, model=None):
+            self.probed = True
+            target = model or self.default_model
+            cw, mo = catalog.get(target, (None, None))
+            return {"model": target, "context_window": cw, "max_output_tokens": mo}
+
+    class SelectedWrapper:
+        def __init__(self, original, selection):
+            self.original = original
+            self.selection = selection
+
+        def __getattr__(self, name):
+            if name == "default_model" and self.selection.get("model"):
+                return self.selection["model"]
+            return getattr(self.original, name)
+
+        def get_info(self):
+            info = self.original.get_info()
+            overrides = {k: self.selection[k] for k in ("model", "max_output_tokens") if k in self.selection}
+            return SimpleNamespace(defaults={**info.defaults, **overrides}, capabilities=list(info.capabilities))
+
+    selection = {"model": selected_model}
+    if selection_cap is not None:
+        selection["max_output_tokens"] = selection_cap
+    wrapped = SelectedWrapper(UnderlyingProvider(underlying_model), selection)
+
+    resolved, _ = await summary_config(wrapped, {})
+    assert resolved["summary_max_output_tokens"] == expected_cap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["history", "cancel"])
+async def test_prepare_refresh_guard_aborts_on_concurrent_change_or_cancel(change):
+    context, model = await manager(), provider(131072, 32768, finish="end_turn")
+    context.config.pop("max_tokens", None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    model.get_info = lambda: SimpleNamespace(defaults={"model": "large"}, capabilities=[])
+
+    async def slow_refresh(model_name=None):
+        entered.set()
+        await release.wait()
+        return {"model": "large", "context_window": 131072, "max_output_tokens": 32768}
+
+    model.refresh_model_metadata = slow_refresh
+    task = asyncio.create_task(context._prepare(model, None, []))
+    await entered.wait()
+    if change == "history":
+        await context.add_message({"role": "user", "content": "concurrent change"})
+    else:
+        task.cancel()
+    release.set()
+    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+        await task
+    assert not model.calls and not model.counts

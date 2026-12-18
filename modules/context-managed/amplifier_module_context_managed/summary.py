@@ -19,6 +19,9 @@ class SummaryInputTooLarge(Exception):
     """Only a local input-fit refusal authorizes splitting summary source."""
 
 
+_METADATA_REFRESH_TIMEOUT_SECONDS = 10.0
+
+
 async def _read_provider_info(provider):
     """Read provider info and normalized defaults dict (sync or async)."""
     getter = getattr(provider, "get_info", None)
@@ -29,6 +32,57 @@ async def _read_provider_info(provider):
         info = await info
     defaults = info.get("defaults", {}) if isinstance(info, dict) else getattr(info, "defaults", {})
     return info, (defaults if isinstance(defaults, dict) else {})
+
+
+def _selection_overrides_underlying_model(provider, model):
+    """Return True when a wrapper selects a different model than its underlying provider."""
+    selection = getattr(provider, "selection", None)
+    original = getattr(provider, "original", None)
+    if not isinstance(selection, dict) or original is None:
+        return False
+    selected = selection.get("model")
+    if not isinstance(selected, str) or not selected:
+        return False
+    underlying = getattr(original, "default_model", None)
+    if not isinstance(underlying, str) or not underlying:
+        orig_getter = getattr(original, "get_info", None)
+        if callable(orig_getter):
+            orig_info = orig_getter()
+            if not inspect.isawaitable(orig_info):
+                orig_defaults = (
+                    orig_info.get("defaults", {})
+                    if isinstance(orig_info, dict)
+                    else getattr(orig_info, "defaults", {})
+                )
+                if isinstance(orig_defaults, dict):
+                    underlying = orig_defaults.get("model")
+    return underlying != model
+
+
+def _selection_output_cap(provider):
+    """Return any explicit foreground max_output_tokens cap on a selection wrapper."""
+    selection = getattr(provider, "selection", None)
+    if isinstance(selection, dict):
+        cap = selection.get("max_output_tokens")
+        if type(cap) is int and cap > 0:
+            return cap
+    return None
+
+
+async def refresh_provider_metadata(provider, model=None):
+    """Best-effort bounded metadata refresh for lazy-probing providers."""
+    refresher = getattr(provider, "refresh_model_metadata", None)
+    if not callable(refresher):
+        return None
+    try:
+        refreshed = refresher(model)
+        if inspect.isawaitable(refreshed):
+            return await asyncio.wait_for(refreshed, timeout=_METADATA_REFRESH_TIMEOUT_SECONDS)
+        return refreshed
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return None
 
 
 async def summary_config(provider, config):
@@ -48,26 +102,31 @@ async def summary_config(provider, config):
     model = config.get("summarization_model") or getattr(provider, "default_model", None)
     # Ignore an explicitly different model. Equality is only advisory: wrappers
     # may overlay model/output defaults while retaining an inherited window.
-    bound = isinstance(model, str) and defaults.get("model") == model
+    overlaid_other_model = isinstance(model, str) and _selection_overrides_underlying_model(provider, model)
+    bound = isinstance(model, str) and defaults.get("model") == model and not overlaid_other_model
     window, output = (defaults.get("context_window"), defaults.get("max_output_tokens")) if bound else (None, None)
     # A lazy-probing provider (e.g. local OpenAI-compatible endpoints) may not
-    # have discovered model limits yet on a cold worker when compaction runs
-    # before the first completion or budget probe. Give it one bounded chance
-    # to warm metadata before falling back to the conservative 8,192 allowance.
+    # have discovered model limits yet on a cold worker, or a selection wrapper
+    # may have overlaid another model onto the underlying default's get_info().
+    # Ask for explicitly model-bound limits before choosing the implicit allowance.
     refresher = getattr(provider, "refresh_model_metadata", None)
     if explicit is None and (window is None or output is None) and callable(refresher):
-        try:
-            refreshed = refresher(model)
-            if inspect.isawaitable(refreshed):
-                await refreshed
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
+        refreshed_meta = await refresh_provider_metadata(provider, model)
         info, defaults = await _read_provider_info(provider)
         model = config.get("summarization_model") or getattr(provider, "default_model", None)
-        bound = isinstance(model, str) and defaults.get("model") == model
-        window, output = (defaults.get("context_window"), defaults.get("max_output_tokens")) if bound else (None, None)
+        overlaid_other_model = isinstance(model, str) and _selection_overrides_underlying_model(provider, model)
+        if isinstance(refreshed_meta, dict) and isinstance(model, str) and refreshed_meta.get("model") == model:
+            window = refreshed_meta.get("context_window")
+            output = refreshed_meta.get("max_output_tokens")
+            sel_cap = _selection_output_cap(provider)
+            if sel_cap is not None:
+                output = min(output, sel_cap) if type(output) is int and output > 0 else sel_cap
+        elif not overlaid_other_model:
+            bound = isinstance(model, str) and defaults.get("model") == model
+            window, output = (defaults.get("context_window"), defaults.get("max_output_tokens")) if bound else (None, None)
+        else:
+            # Never inherit another model's limits through a selection overlay.
+            window, output = (None, None)
     output = output if type(output) is int and output > 0 else None
     large = type(window) is int and window >= 131072 and output is not None and output >= 32768
     allowance = explicit if explicit is not None else (32768 if large else 8192)
