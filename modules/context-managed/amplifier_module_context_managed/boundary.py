@@ -1077,6 +1077,16 @@ class BoundaryContextManager:
             pressure_tokens = measured_tokens
             if measured_tokens is not None:
                 measurement_kind = "provider_count"
+        refresher = getattr(provider, "refresh_model_metadata", None) if provider is not None else None
+        if token_budget is None and input_limit is None and callable(refresher):
+            try:
+                refreshed = refresher(getattr(provider, "default_model", None))
+                if inspect.isawaitable(refreshed):
+                    await refreshed
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
         if revision != self.revision:
             raise RuntimeError("History changed during request preparation")
         check_request_contract()

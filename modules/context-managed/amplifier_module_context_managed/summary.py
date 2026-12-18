@@ -4,6 +4,7 @@ This is not Responses API native compaction. Opaque provider state and private
 reasoning belong to the canonical transcript, never to a plain-text summary.
 """
 
+import asyncio
 import copy
 import inspect
 import json
@@ -16,6 +17,18 @@ from .checkpoint import digest
 
 class SummaryInputTooLarge(Exception):
     """Only a local input-fit refusal authorizes splitting summary source."""
+
+
+async def _read_provider_info(provider):
+    """Read provider info and normalized defaults dict (sync or async)."""
+    getter = getattr(provider, "get_info", None)
+    if not callable(getter):
+        return None, {}
+    info = getter()
+    if inspect.isawaitable(info):
+        info = await info
+    defaults = info.get("defaults", {}) if isinstance(info, dict) else getattr(info, "defaults", {})
+    return info, (defaults if isinstance(defaults, dict) else {})
 
 
 async def summary_config(provider, config):
@@ -31,20 +44,30 @@ async def summary_config(provider, config):
     explicit = config.get("summary_max_output_tokens")
     if "summary_max_output_tokens" in config and (type(explicit) is not int or explicit <= 0):
         raise ValueError("summary_max_output_tokens must be a positive integer")
-    defaults = {}
-    info = None
-    getter = getattr(provider, "get_info", None)
-    if callable(getter):
-        info = getter()
-        if inspect.isawaitable(info):
-            info = await info
-        defaults = info.get("defaults", {}) if isinstance(info, dict) else getattr(info, "defaults", {})
-    defaults = defaults if isinstance(defaults, dict) else {}
+    info, defaults = await _read_provider_info(provider)
     model = config.get("summarization_model") or getattr(provider, "default_model", None)
     # Ignore an explicitly different model. Equality is only advisory: wrappers
     # may overlay model/output defaults while retaining an inherited window.
     bound = isinstance(model, str) and defaults.get("model") == model
     window, output = (defaults.get("context_window"), defaults.get("max_output_tokens")) if bound else (None, None)
+    # A lazy-probing provider (e.g. local OpenAI-compatible endpoints) may not
+    # have discovered model limits yet on a cold worker when compaction runs
+    # before the first completion or budget probe. Give it one bounded chance
+    # to warm metadata before falling back to the conservative 8,192 allowance.
+    refresher = getattr(provider, "refresh_model_metadata", None)
+    if explicit is None and (window is None or output is None) and callable(refresher):
+        try:
+            refreshed = refresher(model)
+            if inspect.isawaitable(refreshed):
+                await refreshed
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        info, defaults = await _read_provider_info(provider)
+        model = config.get("summarization_model") or getattr(provider, "default_model", None)
+        bound = isinstance(model, str) and defaults.get("model") == model
+        window, output = (defaults.get("context_window"), defaults.get("max_output_tokens")) if bound else (None, None)
     output = output if type(output) is int and output > 0 else None
     large = type(window) is int and window >= 131072 and output is not None and output >= 32768
     allowance = explicit if explicit is not None else (32768 if large else 8192)
