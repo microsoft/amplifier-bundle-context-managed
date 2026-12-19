@@ -337,9 +337,15 @@ class ReadTranscriptTool:
         # boundary as parts stream into _bounded_output so the truncation notice
         # reflects the actual retained output even after notice reclamation.
         boundaries: list[tuple[int, int, int, int]] = []
-        stream_state = {"chars": 0, "first_msg": None}  # first_msg: (turn, msg_num) | None
+        stream_state: dict[str, Any] = {
+            "chars": 0,
+            "first_msg": None,  # (turn, msg_num) | None
+            "first_msg_complete": False,
+        }
 
         def mark_boundary(turn_idx: int, msg_num: int, msg_count: int) -> None:
+            if stream_state["first_msg"] is not None:
+                stream_state["first_msg_complete"] = True
             boundaries.append((stream_state["chars"], turn_idx, msg_num, msg_count))
             if msg_num > 0 and stream_state["first_msg"] is None:
                 stream_state["first_msg"] = (turn_idx, msg_num)
@@ -386,6 +392,7 @@ class ReadTranscriptTool:
                 and stopped_msg > 0
                 and stream_state["first_msg"] == (stopped_turn, stopped_msg)
             )
+            first_msg_alone_overflowed = is_first_emitted_msg and not stream_state["first_msg_complete"]
             return self._truncation_notice(
                 total_turns=total,
                 selected_turns=filtered_indices,
@@ -393,7 +400,7 @@ class ReadTranscriptTool:
                 stopped_turn=stopped_turn,
                 stopped_message=stopped_msg,
                 turn_message_count=turn_msg_count,
-                is_first_emitted_message=is_first_emitted_msg,
+                first_msg_alone_overflowed=first_msg_alone_overflowed,
                 include_tool_results=include_tool_results,
             )
 
@@ -451,7 +458,7 @@ class ReadTranscriptTool:
         stopped_turn: int | None,
         stopped_message: int,
         turn_message_count: int,
-        is_first_emitted_message: bool,
+        first_msg_alone_overflowed: bool,
         include_tool_results: bool,
     ) -> str:
         details = [f"{total_turns} total turns"]
@@ -469,7 +476,7 @@ class ReadTranscriptTool:
         hints: list[str] = []
         oversized_single_note = ""
         if stopped_turn is not None and stopped_message > 0:
-            if is_first_emitted_message:
+            if first_msg_alone_overflowed:
                 oversized_single_note = (
                     f" Message {stopped_message} in turn {stopped_turn} alone exceeds the "
                     f"{cls._MAX_OUTPUT_JSON_BYTES:,}-byte response limit and cannot be paged "
@@ -556,10 +563,12 @@ class ReadTranscriptTool:
                     )
                 notice = notice_factory(len(output))
                 retained = self._json_prefix(output, budget - self._json_length(notice))
-                # Recompute once against the actual retained length in case reclaiming
-                # space for the notice removed a trailing message boundary.
-                updated_notice = notice_factory(len(retained))
-                if updated_notice != notice:
+                # Iterate until the notice stabilizes against the final retained length so
+                # reclaiming space for a longer notice never leaves a stale message boundary.
+                for _ in range(5):
+                    updated_notice = notice_factory(len(retained))
+                    if updated_notice == notice:
+                        break
                     notice = updated_notice
                     retained = self._json_prefix(output, budget - self._json_length(notice))
                 return retained + notice

@@ -140,10 +140,11 @@ async def test_single_oversized_first_message_discloses_unpageable_and_hints_nex
 
 @pytest.mark.asyncio
 async def test_notice_reclaim_past_trailing_boundary_points_to_trimmed_message():
-    # Message 1 takes ~99,850 bytes, message 2 starts right before 100K, message 3 overflows;
-    # reclaiming space for the notice trims back into message 1, so the hint must not skip msg 2.
+    # Message 1 takes ~99,850 bytes (fits on its own), message 2 starts right before 100K,
+    # message 3 overflows; reclaiming space for the notice trims back into message 1, so the
+    # notice must NOT falsely claim message 1 alone exceeds 100K and must recommend re-reading it.
     messages = [
-        {"role": "user", "content": "U" * 99_850},
+        {"role": "user", "content": "U" * 99_800 + "_MSG1_SUFFIX"},
         {"role": "assistant", "content": "MSG2_UNIQUE_BODY"},
         {"role": "assistant", "content": "Z" * 5_000},
     ]
@@ -152,11 +153,27 @@ async def test_notice_reclaim_past_trailing_boundary_points_to_trimmed_message()
     assert first.success
     assert_bounded(first.output)
     assert "MSG2_UNIQUE_BODY" not in first.output
-    # Notice reclamation trims into message 1 (first emitted message) -> hints message_offset=2
-    assert "message_offset=2" in first.output
-    follow = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": 2})
-    assert follow.success
-    assert "MSG2_UNIQUE_BODY" in follow.output
+    assert "alone exceeds" not in first.output
+    assert "message_offset=1" in first.output
+
+
+@pytest.mark.asyncio
+async def test_two_turn_notice_reclaim_does_not_misclassify_recoverable_first_turn():
+    messages = [
+        {"role": "user", "content": ("A" * 99_800) + "_TURN1_TAIL"},
+        {"role": "user", "content": "B" * 5_000},
+    ]
+    tool = host_tool(messages)
+    both = await tool.execute({"start_turn": 1, "end_turn": 2})
+    assert both.success
+    assert_bounded(both.output)
+    assert "_TURN1_TAIL" not in both.output
+    assert "alone exceeds" not in both.output
+    assert "start_turn=1, end_turn=1, message_offset=1" in both.output
+
+    isolated = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": 1})
+    assert isolated.success
+    assert "_TURN1_TAIL" in isolated.output
 
 
 @pytest.mark.asyncio
