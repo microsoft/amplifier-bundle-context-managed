@@ -1704,6 +1704,9 @@ class BoundaryContextManager:
         async def attempt(rows, omitted=False, *, allow_reduced_output=True, probe_only=False):
             nonlocal last_error
             guard()
+            # Copy the candidate list before inserting/appending overlays so cached
+            # projections (e.g. projected_full()) are never mutated across retries.
+            rows = list(rows)
             if omitted:
                 slot = next((i for i, row in enumerate(rows)
                              if row.get("role") not in {"system", "developer"}), len(rows))
@@ -1727,7 +1730,9 @@ class BoundaryContextManager:
             except Exception as error:
                 guard()
                 if not (isinstance(error, ContextLengthError) and hasattr(error, "context_input_limit")
-                        or (select_first or probe_only) and transient_count_unavailable(error)):
+                        or (select_first or probe_only) and transient_count_unavailable(error)
+                        or (probe_only and checkpoint_rows is not None
+                            and isinstance(getattr(error, "count_failure", None), dict))):
                     raise
                 if probe_only and measurement is not None and transient_count_unavailable(error):
                     # Ensure a transient count outage on a cold probe activates the
@@ -2012,16 +2017,16 @@ class BoundaryContextManager:
                     result = await fitter.get_messages_for_request_retaining(retain_contents=retain, provider=provider,
                         token_budget=token_budget, hard_fit=hard_fit)
                 except ContextLengthError as fit_error:
-                    limit = getattr(fit_error, "context_input_limit", None)
-                    valid_limit = limit if type(limit) is int and limit > 0 else None
-                    effective_budget = (
-                        min(token_budget, valid_limit)
-                        if type(token_budget) is int and valid_limit is not None
-                        else (valid_limit if valid_limit is not None else token_budget)
-                    )
+                    def effective_limit(err):
+                        lim = getattr(err, "context_input_limit", None)
+                        if type(lim) is not int or lim <= 0:
+                            return None
+                        return min(token_budget, lim) if type(token_budget) is int else lim
+
+                    effective_budget = effective_limit(fit_error)
                     eligible = self._boundary(self.messages, retain_contents, keep_recent=1)
                     checkpointed = self.summary[0] if self.summary else 0
-                    if provider is not None and valid_limit is not None and eligible > checkpointed:
+                    if provider is not None and effective_budget is not None and eligible > checkpointed:
                         fitter, retain = await self._prepare(
                             provider, effective_budget, retain_contents,
                             reason="provider_overflow", portable_offer=offer)
@@ -2034,14 +2039,12 @@ class BoundaryContextManager:
                                 retain_contents=retain, provider=provider,
                                 token_budget=token_budget, hard_fit=hard_fit)
                         except ContextLengthError as retry_error:
-                            retry_limit = getattr(retry_error, "context_input_limit", None)
-                            valid_retry = retry_limit if type(retry_limit) is int and retry_limit > 0 else valid_limit
-                            fallback = min(token_budget, valid_retry) if type(token_budget) is int and valid_retry is not None else (valid_retry if valid_retry is not None else token_budget)
+                            fallback = effective_limit(retry_error)
                             if self.config.get("foreground_continuation") and fallback is not None:
                                 overflow_fallback_budget = fallback
                             else:
                                 raise
-                    elif self.config.get("foreground_continuation") and valid_limit is not None:
+                    elif self.config.get("foreground_continuation") and effective_budget is not None:
                         overflow_fallback_budget = effective_budget
                     else:
                         raise

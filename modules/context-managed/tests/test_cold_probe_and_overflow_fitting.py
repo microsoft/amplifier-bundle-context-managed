@@ -676,3 +676,160 @@ async def test_tiny_window_negative_allowance_raises_context_length_error_not_no
         )
 
 
+@pytest.mark.asyncio
+async def test_attempt_does_not_duplicate_pending_operation_carriers_across_retries():
+    """Astra CM-R2-1 regression: cached projected_full() must never be mutated in-place by
+    attempt(), so every fitting candidate carries at most one context-managed-operations row.
+    """
+    rows = [
+        {"role": "system", "content": "Required instructions"},
+        {"role": "user", "content": "Short question"},
+    ]
+    ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    ctx.active_operations = lambda: [{"id": "op-1", "status": "running"}]
+    await ctx.set_messages(rows)
+    provider = ColdWarmProvider(real_window=10_000, real_output=2_000)
+    provider.warm = True
+
+    seen_op_counts: list[int] = []
+
+    async def count(view):
+        op_rows = [r for r in view if (r.get("metadata") or {}).get("source") == "context-managed-operations"]
+        seen_op_counts.append(len(op_rows))
+        req = ChatRequest(messages=[Message(**r) for r in view])
+        return {
+            "dispatch": req,
+            "budget_decision": {
+                "estimated_input_tokens": 9_000,
+                "input_limit_tokens": 8_000,
+                "max_output_tokens": 2_000,
+                "measurement": {"kind": "provider_count", "source": "fixture", "input_tokens": 9_000},
+            },
+        }
+
+    with pytest.raises(ContextLengthError):
+        await ctx.get_measured_request_view(provider=provider, retain_contents=[], count_view=count)
+
+    assert len(seen_op_counts) >= 1
+    assert all(c == 1 for c in seen_op_counts)
+
+
+@pytest.mark.asyncio
+async def test_default_retaining_path_blocks_naive_zero_estimate_provider():
+    """Astra CM-R2-2 regression: default hard_fit=False retaining path must still apply
+    calibrated_floor_tokens() when an estimate-only provider echoes context_estimate=0.
+    """
+    class EchoEstimateProvider:
+        def get_info(self):
+            return {"defaults": {"context_window": 8_192, "max_output_tokens": 2_048}}
+
+        def request_budget(self, request, *, context_estimate=0, **kwargs):
+            return {
+                "estimated_input_tokens": context_estimate,
+                "input_limit_tokens": 4_096,
+                "max_output_tokens": 2_048,
+                "context_token_budget": 4_096,
+                "context_window_tokens": 8_192,
+            }
+
+    ctx = BoundaryContextManager({"compaction_notice_enabled": False})
+    await ctx.set_messages([
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "X" * 300_000},
+    ])
+    with pytest.raises(ContextLengthError):
+        await ctx.get_messages_for_request_retaining(
+            retain_contents=[], provider=EchoEstimateProvider(), hard_fit=False
+        )
+
+
+@pytest.mark.asyncio
+async def test_checkpointed_cold_probe_handles_real_loop_measurement_unavailable_shape():
+    """Fable N1 regression: real loop-streaming RequestMeasurementUnavailable carries
+    count_failure={'category': 'invalid_response', 'retryable': False}. On a checkpointed
+    cold probe, this must fall back to a bounded view instead of failing the turn.
+    """
+    rows = [
+        {"role": "system", "content": "Required instructions"},
+        {"role": "user", "content": "Original goal"},
+        {"role": "assistant", "content": "Done initial"},
+        {"role": "user", "content": "Continue"},
+    ]
+    for idx in range(20):
+        rows.extend(_tool_exchange(f"k-{idx}", "y" * 45_000, assistant_text=f"Step {idx}"))
+    rows.append({"role": "user", "content": "Next step"})
+
+    ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await ctx.set_messages(rows)
+    ctx.summary = (4, "Recoverable checkpoint summary")
+    ctx.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+    provider = ColdWarmProvider(real_window=1_000_000, real_output=65_536)
+
+    class RealLoopUnavailable(RuntimeError):
+        def __init__(self, msg: str):
+            super().__init__(msg)
+            self.count_failure = {"category": "invalid_response", "retryable": False}
+
+    fail_first = True
+
+    async def count(view):
+        nonlocal fail_first
+        if fail_first and "Recoverable checkpoint summary" in str(view):
+            fail_first = False
+            raise RealLoopUnavailable("No usable provider input count was returned")
+        provider.warm = True
+        return attempt(view, 50_000, limit=934_464)
+
+    result = await ctx.get_measured_request_view(provider=provider, retain_contents=[], count_view=count)
+    assert result["continuation"] == "incomplete_history"
+    assert result["measured_after"] == 50_000
+
+
+@pytest.mark.asyncio
+async def test_non_continuation_mode_does_not_hard_stop_above_bundle_max_tokens_on_1m_window():
+    """Fable N2 regression: when foreground_continuation is False (e.g. root bundle.md
+    default max_tokens=200_000), a 1M-window provider with a 260K tail must still dispatch
+    instead of hitting an unrecoverable hard stop at 200K.
+    """
+    rows = [
+        {"role": "system", "content": "Required instructions"},
+        {"role": "user", "content": "Large tail " + "w" * 20_000},
+    ]
+    for exact in (True, False):
+        ctx = BoundaryContextManager({
+            "foreground_continuation": False,
+            "max_tokens": 200_000,
+            "compaction_notice_enabled": False,
+        })
+        await ctx.set_messages(rows)
+        provider = ColdWarmProvider(real_window=1_000_000, real_output=64_000)
+        provider.warm = True
+
+        async def count(view, _exact=exact):
+            req = ChatRequest(messages=[Message(**r) for r in view])
+            decision = {
+                "estimated_input_tokens": 260_000,
+                "input_limit_tokens": 936_000,
+                "max_output_tokens": 64_000,
+            }
+            if _exact:
+                decision["measurement"] = {
+                    "kind": "provider_count",
+                    "source": "fixture",
+                    "input_tokens": 260_000,
+                }
+            return {"dispatch": req, "budget_decision": decision}
+
+        result = await ctx.get_measured_request_view(provider=provider, retain_contents=[], count_view=count)
+        assert result["policy_budget"] == 936_000
+
+
+
