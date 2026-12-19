@@ -37,9 +37,8 @@ Core context management module implementing the `ContextManager` protocol from `
 Provides the `read_transcript` tool for formatted host-history retrieval and
 separate bounded raw archive access:
 
-- **Turn-based access and search** -- retrieve formatted host canonical history; message text and tool arguments can be truncated
+- **Turn-based access, tail, and search** -- retrieve formatted host canonical history with no per-turn call rate limit, optional `include_tool_results=false`, and `message_offset` continuation for oversized turns
 - **Legacy archive access** -- explicit approved IDs select bounded raw record pages and referenced sidecar byte pages, without rewriting files or importing them into canonical history
-- **Rate-limited** -- configurable per-turn call limit to prevent excessive retrieval
 
 Only explicit archives return complete raw records within page limits; an
 oversized single record fails visibly. See the

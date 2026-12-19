@@ -142,20 +142,19 @@ async def test_ids_schema_mount_and_configuration_snapshot(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_archive_uses_existing_rate_limit_and_reset(tmp_path):
+async def test_archive_reads_are_not_rate_limited(tmp_path):
     path, _ = write_archive(tmp_path)
     tool = ReadTranscriptTool(MagicMock(), 1, {"saved": str(path)})
-    assert (await read(tool)).success
-    limited = await read(tool)
-    assert not limited.success and limited.error["message"] == "rate_limit_exceeded"
-    assert "Rate limit exceeded" in limited.output
+    for _ in range(5):
+        assert (await read(tool)).success
     tool.reset_rate_limit()
     assert (await read(tool)).success
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key,value", [
-    ("start_turn", 1), ("end_turn", 2), ("search", ""), ("path", "not-approved")
+    ("start_turn", 1), ("end_turn", 2), ("tail", 3), ("search", ""),
+    ("include_tool_results", False), ("message_offset", 2), ("path", "not-approved"),
 ])
 async def test_no_mixed_turn_search_or_caller_paths(tmp_path, key, value):
     path, _ = write_archive(tmp_path)
@@ -584,12 +583,20 @@ def test_default_schema_has_no_empty_enum_and_accepts_ordinary_history():
     # installed; this is not a claim of full provider/Draft validation.
     for spec in schema["properties"].values():
         assert "enum" not in spec or spec["enum"]
-    assert set(schema["properties"]) == {"start_turn", "end_turn", "search"}
-    for arguments in ({}, {"start_turn": 1, "end_turn": 2}, {"search": "example"}):
+    assert set(schema["properties"]) == {
+        "start_turn", "end_turn", "tail", "search",
+        "include_tool_results", "message_offset",
+    }
+    for arguments in (
+        {},
+        {"start_turn": 1, "end_turn": 2},
+        {"tail": 5},
+        {"search": "example", "include_tool_results": False, "message_offset": 2},
+    ):
         assert not schema.get("required")
         for key, value in arguments.items():
             expected = schema["properties"][key]["type"]
-            assert isinstance(value, {"integer": int, "string": str}[expected])
+            assert isinstance(value, {"integer": int, "string": str, "boolean": bool}[expected])
 
 
 @pytest.mark.asyncio

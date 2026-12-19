@@ -60,8 +60,8 @@ class TestOutputFormatting:
         assert "Turn 1" not in result
         assert "Turn 4" not in result
 
-    def test_truncates_long_content(self):
-        """Content longer than 2000 chars is truncated with a note showing char count."""
+    def test_preserves_long_user_content_within_response_budget(self):
+        """Long user/assistant messages (e.g. 5,000 chars) are no longer arbitrarily chopped at 2,000 chars."""
         long_content = "x" * 5000
         turns = [
             [
@@ -70,10 +70,8 @@ class TestOutputFormatting:
         ]
         result = self.tool._format_turns(turns, start_turn=1)
 
-        # Should mention truncation
-        assert "truncated" in result.lower()
-        # Should show original length — either 5,000 or 5000 is acceptable
-        assert "5,000" in result or "5000" in result
+        assert long_content in result
+        assert "truncated" not in result.lower()
 
     def test_tool_call_formatted(self):
         """Assistant tool calls show the function name; tool results show tool_call_id."""

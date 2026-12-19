@@ -71,9 +71,200 @@ async def test_first_matching_turn_is_bounded_and_history_unchanged(kind, select
     assert "OMITTED_TAIL" not in result.output
     assert "incomplete" in result.output.lower()
     assert "canonical history is unchanged" in result.output.lower()
-    assert "cannot recover omitted content within an oversized turn" in result.output
+    assert "message_offset=" in result.output
+    assert "include_tool_results=false" in result.output
     assert "Showing turns" not in result.output
     assert messages == original
+
+
+@pytest.mark.asyncio
+async def test_oversized_turn_tail_is_recoverable_via_message_offset_and_skip_tool_results():
+    messages = large_messages("giant")
+    tool = host_tool(messages)
+
+    skipped_tools = await tool.execute({"start_turn": 1, "end_turn": 1, "include_tool_results": False})
+    assert skipped_tools.success
+    assert "OMITTED_TAIL" in skipped_tools.output
+    assert "[tool_call: read_transcript({})]" in skipped_tools.output
+    assert "[tool result:" not in skipped_tools.output
+
+    resumed = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": 4})
+    assert resumed.success
+    assert "OMITTED_TAIL" in resumed.output
+    assert "(from message 4 of 4)" in resumed.output
+
+
+@pytest.mark.asyncio
+async def test_continuation_hint_re_reads_partially_truncated_message_without_skip():
+    import re
+    messages = [
+        {"role": "user", "content": "A" * 80_000},
+        {"role": "assistant", "content": "START_MSG2_" + ("B" * 30_000) + "_END_MSG2"},
+        {"role": "assistant", "content": "FINAL_MSG3"},
+    ]
+    tool = host_tool(messages)
+    first = await tool.execute({"start_turn": 1, "end_turn": 1})
+    assert first.success
+    assert_bounded(first.output)
+    assert "_END_MSG2" not in first.output
+    assert "Search selects turns" not in first.output
+    match = re.search(r"message_offset=(\d+)", first.output)
+    assert match is not None
+    hinted_offset = int(match.group(1))
+    assert hinted_offset == 2
+
+    follow = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": hinted_offset})
+    assert follow.success
+    assert "START_MSG2_" in follow.output
+    assert "_END_MSG2" in follow.output
+    assert "FINAL_MSG3" in follow.output
+
+
+@pytest.mark.asyncio
+async def test_single_oversized_first_message_discloses_unpageable_and_hints_next():
+    messages = [
+        {"role": "user", "content": "X" * 150_000},
+        {"role": "assistant", "content": "RECOVERABLE_MSG2"},
+    ]
+    tool = host_tool(messages)
+    first = await tool.execute({"start_turn": 1, "end_turn": 1})
+    assert first.success
+    assert_bounded(first.output)
+    assert "alone exceeds" in first.output
+    assert "message_offset=2" in first.output
+
+    follow = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": 2})
+    assert follow.success
+    assert "RECOVERABLE_MSG2" in follow.output
+
+
+@pytest.mark.asyncio
+async def test_notice_reclaim_past_trailing_boundary_advances_without_repeating():
+    import re
+    # Message 1 takes ~99,800 bytes (fits on its own), message 2 starts right before 100K,
+    # message 3 overflows; reclaiming space for the notice trims back into message 1.
+    # Because the current call is already single-turn at message_offset=1, the notice must
+    # disclose the trimmed tail and advance to message_offset=2 (never repeat the same call).
+    messages = [
+        {"role": "user", "content": "U" * 99_800 + "_MSG1_SUFFIX"},
+        {"role": "assistant", "content": "MSG2_UNIQUE_BODY"},
+        {"role": "assistant", "content": "Z" * 5_000},
+    ]
+    tool = host_tool(messages)
+    seen_calls = set()
+    req = {"start_turn": 1, "end_turn": 1}
+    outputs = []
+    for _ in range(5):
+        key = (req.get("start_turn"), req.get("end_turn"), req.get("message_offset", 1))
+        assert key not in seen_calls, f"repeated non-progressing call: {key}"
+        seen_calls.add(key)
+        res = await tool.execute(req)
+        assert res.success
+        assert_bounded(res.output)
+        outputs.append(res.output)
+        match = re.search(r"start_turn=(\d+), end_turn=(\d+), message_offset=(\d+)", res.output)
+        if not match:
+            break
+        req = {
+            "start_turn": int(match.group(1)),
+            "end_turn": int(match.group(2)),
+            "message_offset": int(match.group(3)),
+        }
+    assert "alone exceeds" not in outputs[0]
+    assert "trimmed to fit the truncation notice" in outputs[0]
+    assert "message_offset=2" in outputs[0]
+    assert any("MSG2_UNIQUE_BODY" in out for out in outputs)
+
+
+@pytest.mark.asyncio
+async def test_two_turn_notice_reclaim_does_not_misclassify_recoverable_first_turn():
+    messages = [
+        {"role": "user", "content": ("A" * 99_800) + "_TURN1_TAIL"},
+        {"role": "user", "content": "B" * 5_000},
+    ]
+    tool = host_tool(messages)
+    both = await tool.execute({"start_turn": 1, "end_turn": 2})
+    assert both.success
+    assert_bounded(both.output)
+    assert "_TURN1_TAIL" not in both.output
+    assert "alone exceeds" not in both.output
+    assert "start_turn=1, end_turn=1, message_offset=1" in both.output
+
+    isolated = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": 1})
+    assert isolated.success
+    assert "_TURN1_TAIL" in isolated.output
+
+
+@pytest.mark.asyncio
+async def test_message_offset_applies_only_to_first_turn_and_include_tool_results_hides_tool_excerpts():
+    messages = [
+        {"role": "user", "content": "t1 msg1"},
+        {"role": "assistant", "content": "t1 msg2"},
+        {"role": "user", "content": "t2 msg1"},
+        {"role": "assistant", "content": "t2 msg2"},
+    ]
+    tool = host_tool(messages)
+    res = await tool.execute({"start_turn": 1, "end_turn": 2, "message_offset": 2})
+    assert res.success
+    assert "t1 msg1" not in res.output and "t1 msg2" in res.output
+    assert "t2 msg1" in res.output and "t2 msg2" in res.output
+
+    tool_only_hit = [
+        {"role": "user", "content": "question"},
+        {"role": "tool", "tool_call_id": "tc1", "content": ("a" * 3000) + " SECRET_TOOL_TOKEN"},
+    ]
+    res2 = await host_tool(tool_only_hit).execute({"search": "SECRET_TOOL_TOKEN", "include_tool_results": False})
+    assert res2.success
+    assert res2.output == "No matches found."
+
+
+@pytest.mark.asyncio
+async def test_search_matches_multiblock_content_and_excludes_private_reasoning():
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "Check provider setup"}]},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "text": "SECRET_THOUGHT_TOKEN"},
+            {"type": "text", "text": "Recommendation: Option A uses provider-chat-completions."},
+        ]},
+        {"role": "user", "content": "Follow-up"},
+        {"role": "assistant", "content": "Confirmed Option A."},
+    ]
+    tool = host_tool(messages)
+
+    found = await tool.execute({"search": "Option A"})
+    assert found.success
+    assert "Turn 1" in found.output and "Turn 2" in found.output
+    assert "provider-chat-completions" in found.output
+
+    tail_match = await tool.execute({"search": "Option A", "tail": 1})
+    assert tail_match.success
+    assert "Turn 1" not in tail_match.output and "Turn 2" in tail_match.output
+
+    hidden = await tool.execute({"search": "SECRET_THOUGHT_TOKEN"})
+    assert hidden.success and hidden.output == "No matches found."
+
+
+@pytest.mark.asyncio
+async def test_tail_selects_last_n_turns_and_truncation_lists_remaining_matching_turns():
+    messages = [
+        {"role": "user", "content": "needle turn 1"},
+        {"role": "assistant", "content": "ans 1"},
+        *large_messages("giant"),
+        {"role": "user", "content": "needle turn 3"},
+        {"role": "assistant", "content": "ans 3"},
+    ]
+    tool = host_tool(messages)
+
+    last_one = await tool.execute({"tail": 1})
+    assert last_one.success
+    assert last_one.output == "--- Turn 3 ---\n[user] needle turn 3\n[assistant] ans 3"
+
+    truncated_search = await tool.execute({"search": "needle"})
+    assert truncated_search.success
+    assert_bounded(truncated_search.output)
+    assert "3 total turns" in truncated_search.output
+    assert "matching turns: 1, 2, 3" in truncated_search.output
+    assert "start_turn=3" in truncated_search.output
 
 
 @pytest.mark.asyncio
