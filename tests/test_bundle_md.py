@@ -69,10 +69,10 @@ class TestFrontmatter:
             "amplifier_module_tool_transcript:mount")
         assert (path / "amplifier_module_tool_transcript/__init__.py").is_file()
 
-    def test_tool_transcript_rate_limit_config(self):
+    def test_tool_transcript_has_no_rate_limit_config(self):
         fm, _ = parse_bundle_md()
         transcript = next(tool for tool in fm["tools"] if tool["module"] == "tool-transcript")
-        assert transcript["config"] == {"rate_limit_per_turn": 3}
+        assert "rate_limit_per_turn" not in (transcript.get("config") or {})
 
     def test_boundary_configuration(self):
         from amplifier_module_context_managed import LEGACY_ONLY_OPTIONS

@@ -38,28 +38,24 @@ class TestMount:
         assert call_args.kwargs["name"] == "read_transcript"
 
     @pytest.mark.asyncio
-    async def test_mount_passes_rate_limit_config(self):
-        """config={'rate_limit_per_turn': 5} results in tool._rate_limit_per_turn == 5."""
+    async def test_mount_ignores_legacy_rate_limit_config(self):
+        """Legacy config={'rate_limit_per_turn': 1} mounts cleanly and registers no rate-limit hook."""
         coordinator = self._make_coordinator()
 
-        await mount(coordinator, config={"rate_limit_per_turn": 5})
+        await mount(coordinator, config={"rate_limit_per_turn": 1})
 
-        # Retrieve the tool instance from the call
-        call_args = coordinator.mount.call_args
-        tool = call_args.args[1]
-        assert tool._rate_limit_per_turn == 5
+        coordinator.mount.assert_called_once()
+        coordinator.hooks.register.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_mount_default_rate_limit(self):
-        """No config results in tool._rate_limit_per_turn == 3 (the default)."""
+    async def test_mount_registers_no_rate_limit_hook(self):
+        """Default mount registers only the tool, with no prompt:submit rate-limit hook."""
         coordinator = self._make_coordinator()
 
         await mount(coordinator)
 
-        # Retrieve the tool instance from the call
-        call_args = coordinator.mount.call_args
-        tool = call_args.args[1]
-        assert tool._rate_limit_per_turn == 3
+        coordinator.mount.assert_called_once()
+        coordinator.hooks.register.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_mount_no_config(self):

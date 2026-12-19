@@ -69,8 +69,6 @@ tools:
     source: git+https://github.com/microsoft/amplifier-module-tool-search@main
   # NOTE: delegate tool comes from agents behavior
   - module: tool-transcript
-    config:
-      rate_limit_per_turn: 3
 
 agents:
   include:

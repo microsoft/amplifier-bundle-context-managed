@@ -24,11 +24,14 @@ from .legacy import (
 logger = logging.getLogger(__name__)
 
 TOOL_DESCRIPTION = (
-    "Retrieve earlier session details by turn range or search query. Active host "
-    "history is formatted and may be incomplete: long text or tool arguments may "
-    "be truncated, and the output string is limited to 100,000 JSON-encoded ASCII "
-    "bytes (including escaping, quotes and omission notice; excluding the host "
-    "receipt wrapper). Search selects whole turns and includes a short excerpt for text matches deep in a message. "
+    "Retrieve earlier session details by turn range, tail count, or search query. "
+    "Active host history is formatted and bounded to 100,000 JSON-encoded ASCII "
+    "bytes per call (including escaping, quotes and omission notice; excluding the "
+    "host receipt wrapper), with no per-turn call limit. Search matches across "
+    "visible text (including multi-block messages), selects whole turns, and "
+    "includes a short excerpt for matches deep in a message. Use tail for the last "
+    "N turns, include_tool_results=false to skip large tool result bodies, and "
+    "message_offset to continue reading inside an oversized turn. "
     "When archive IDs are configured, explicit archive requests instead return "
     "bounded complete raw records or original tool-result byte pages."
 )
@@ -36,48 +39,42 @@ TOOL_DESCRIPTION = (
 
 async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> None:
     """Mount the transcript tool into the coordinator."""
-    rate_limit = (config or {}).get("rate_limit_per_turn", 3)
     tool = ReadTranscriptTool(
-        coordinator, rate_limit_per_turn=rate_limit,
+        coordinator,
         legacy_transcript_paths=(config or {}).get("legacy_transcript_paths"),
     )
     preflight_archives(tool._archives)
     await coordinator.mount("tools", tool, name=tool.name)
-    async def reset(event, data):
-        from amplifier_core import HookResult
-        tool.reset_rate_limit()
-        return HookResult()
-    if getattr(coordinator, "hooks", None):
-        coordinator.hooks.register("prompt:submit", reset, name="transcript-rate-limit")
     logger.info("tool-transcript mounted: registered 'read_transcript'")
 
 
 class ReadTranscriptTool:
     """Tool for reading bounded, formatted transcript views on demand.
 
-    Canonical originals are never modified. Formatted active-history views may
-    omit content; only explicit archive reads provide complete raw records.
+    Canonical originals are never modified. Formatted active-history views are
+    bounded per response with no per-turn call rate limit; explicit archive
+    reads provide complete raw records.
     """
 
-    _MAX_CONTENT_LENGTH: int = 2000
+    _EXCERPT_OFFSET_THRESHOLD: int = 2000
+    _MAX_TOOL_ARG_LENGTH: int = 2000
     # ASCII JSON encoding also bounds decoded characters and UTF-8 bytes.
     # This is the output string budget, not an arbitrary host receipt envelope.
     _MAX_OUTPUT_JSON_BYTES: int = 100_000
-    _OUTPUT_NOTICE = (
-        "\n\n[Output truncated: incomplete formatted transcript; the last displayed "
-        "turn may be partial and later content is omitted. Search selects turns; "
-        "matching text may be omitted. Narrower turn ranges may retrieve later "
-        "turns, but cannot recover omitted content within an oversized turn. "
-        "Canonical history is unchanged.]"
-    )
+    _PRIVATE_BLOCK_TYPES = frozenset({
+        "thinking", "reasoning", "redacted_thinking",
+    })
+    _NON_TEXT_ASSISTANT_BLOCK_TYPES = frozenset({
+        "tool_call", "tool_use", "thinking", "reasoning", "redacted_thinking",
+    })
 
     def __init__(
-        self, coordinator: Any, rate_limit_per_turn: int = 3,
+        self, coordinator: Any, rate_limit_per_turn: int | None = None,
         legacy_transcript_paths: dict[str, str | ArchiveSpec] | None = None,
     ) -> None:
         self._coordinator = coordinator
-        self._rate_limit_per_turn = rate_limit_per_turn
-        self._calls_this_turn: int = 0
+        # rate_limit_per_turn is accepted and ignored for backwards compatibility.
+        del rate_limit_per_turn
         self._archives = approve_archives(legacy_transcript_paths)
 
     @property
@@ -105,16 +102,43 @@ class ReadTranscriptTool:
                     "type": "integer",
                     "description": "Last turn number to retrieve (inclusive).",
                 },
+                "tail": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": (
+                        "Retrieve only the last N turns (or last N matching turns "
+                        "when combined with search)."
+                    ),
+                },
                 "search": {
                     "type": "string",
-                    "description": "Text to search for across all transcript entries.",
+                    "description": "Text or regex pattern to search across visible transcript messages.",
+                },
+                "include_tool_results": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "Include tool result bodies in formatted output (default true). "
+                        "Set false to omit tool result bodies and focus on conversation "
+                        "and tool call summaries."
+                    ),
+                },
+                "message_offset": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 1,
+                    "description": (
+                        "1-indexed message number within a turn to start formatting from. "
+                        "Use to continue reading inside an oversized turn after truncation."
+                    ),
                 },
                 "archive_id": {
                     "type": "string",
                     "enum": list(self._archives),
                     "description": (
                         "Host-approved Legacy archive ID; no caller filesystem paths. "
-                        "Do not combine with start_turn, end_turn, or search. "
+                        "Do not combine with start_turn, end_turn, tail, search, "
+                        "include_tool_results, or message_offset. "
                         "Returns complete raw JSON records plus header, byte offsets, "
                         "next_offset_bytes and eof; no automatic history import."
                     ),
@@ -171,23 +195,16 @@ class ReadTranscriptTool:
         }
         if not self._archives:
             schema["properties"] = {
-                key: schema["properties"][key] for key in ("start_turn", "end_turn", "search")
+                key: schema["properties"][key]
+                for key in (
+                    "start_turn", "end_turn", "tail", "search",
+                    "include_tool_results", "message_offset",
+                )
             }
         return schema
 
     async def execute(self, input: dict[str, Any]) -> ToolResult:
         """Execute the transcript read operation."""
-        # Rate limit check
-        if self._calls_this_turn >= self._rate_limit_per_turn:
-            return ToolResult(
-                success=False,
-                output="Rate limit exceeded: too many transcript reads this turn.",
-                error={"message": "rate_limit_exceeded"},
-            )
-
-        # Increment call counter
-        self._calls_this_turn += 1
-
         # Explicit archives take precedence even when host history is active.
         # Pagination options without an archive ID never silently hit live history.
         if set(input) & {
@@ -239,8 +256,23 @@ class ReadTranscriptTool:
 
         # Turn range (1-indexed): clamp start and end
         total = len(turns)
-        start = max(1, input.get("start_turn", 1))
-        end = min(total, input.get("end_turn", total))
+        raw_tail = input.get("tail")
+        tail = max(1, raw_tail) if isinstance(raw_tail, int) and not isinstance(raw_tail, bool) else None
+        include_tool_results = bool(input.get("include_tool_results", True))
+        raw_msg_offset = input.get("message_offset", 1)
+        message_offset = (
+            max(1, raw_msg_offset)
+            if isinstance(raw_msg_offset, int) and not isinstance(raw_msg_offset, bool)
+            else 1
+        )
+        search = input.get("search")
+
+        if tail is not None and not search and "start_turn" not in input and "end_turn" not in input:
+            start = max(1, total - tail + 1)
+            end = total
+        else:
+            start = max(1, input.get("start_turn", 1))
+            end = min(total, input.get("end_turn", total))
 
         # start beyond total: return empty with turn count
         if start > total:
@@ -254,8 +286,7 @@ class ReadTranscriptTool:
         range_indices = list(range(start, end + 1))  # 1-indexed turn numbers
 
         # Search filter (optional)
-        excerpts = {}
-        search = input.get("search")
+        excerpts: dict[int, tuple[int, int, str]] = {}
         if search:
             # Compile as regex (IGNORECASE); fall back to literal match on invalid regex
             try:
@@ -266,35 +297,45 @@ class ReadTranscriptTool:
             filtered_turns: list[list[dict]] = []
             filtered_indices: list[int] = []
             for idx, turn_msgs in zip(range_indices, range_turns):
-                combined = " ".join(
-                    msg.get("content", "")
-                    for msg in turn_msgs
-                    if isinstance(msg.get("content"), str)
-                )
+                row_texts: list[tuple[int, dict, str]] = []
+                for number, row in enumerate(turn_msgs, 1):
+                    text = self._searchable_text(row)
+                    if text:
+                        row_texts.append((number, row, text))
+                combined = " ".join(text for _, _, text in row_texts)
                 match = pattern.search(combined)
                 if match:
                     filtered_turns.append(turn_msgs)
                     filtered_indices.append(idx)
-                    # Locate the hit in the same plain-text fields already
+                    # Locate the hit in the same visible text fields already
                     # searched. Keep regex matches across messages compatible.
                     offset = 0
-                    for number, row in enumerate(turn_msgs, 1):
-                        text = row.get("content")
-                        if not isinstance(text, str):
-                            continue
-                        start = match.start() - offset
-                        if 0 <= start < len(text):
-                            if (start >= self._MAX_CONTENT_LENGTH
+                    for number, row, text in row_texts:
+                        hit = match.start() - offset
+                        if 0 <= hit < len(text):
+                            if (hit >= self._EXCERPT_OFFSET_THRESHOLD
                                     and row.get("role") in {"user", "assistant", "tool"}):
-                                excerpts[idx] = number, start
+                                excerpts[idx] = (number, hit, text[max(0, hit - 80):hit + 320])
                             break
                         offset += len(text) + 1
 
             if not filtered_turns:
                 return ToolResult(success=True, output="No matches found.")
+            if tail is not None:
+                filtered_turns = filtered_turns[-tail:]
+                filtered_indices = filtered_indices[-tail:]
         else:
             filtered_turns = range_turns
             filtered_indices = range_indices
+            if tail is not None:
+                filtered_turns = filtered_turns[-tail:]
+                filtered_indices = filtered_indices[-tail:]
+
+        cursor: dict[str, int | None] = {
+            "turn": None,
+            "message": 0,
+            "turn_message_count": 0,
+        }
 
         # Consume formatting incrementally; never construct all selected turns
         # (or even one giant tool-result turn) before applying the output budget.
@@ -302,16 +343,110 @@ class ReadTranscriptTool:
             for position, (idx, messages) in enumerate(zip(filtered_indices, filtered_turns)):
                 if position:
                     yield "\n\n"
-                rendered = self._iter_turn_parts(messages, idx)
+                cursor["turn"] = idx
+                cursor["message"] = 0
+                cursor["turn_message_count"] = len(messages)
+                rendered = self._iter_turn_parts(
+                    messages,
+                    idx,
+                    include_tool_results=include_tool_results,
+                    message_offset=message_offset,
+                    cursor=cursor,
+                )
                 yield next(rendered)  # Turn heading precedes the optional match excerpt.
                 if idx in excerpts:
-                    number, start = excerpts[idx]
-                    text = messages[number - 1]["content"]
-                    excerpt = text[max(0, start - 80):start + 320]
-                    yield f"\n[Search match in message {number}, character {start}] {excerpt}"
+                    number, hit, excerpt = excerpts[idx]
+                    yield f"\n[Search match in message {number}, character {hit}] {excerpt}"
                 yield from rendered
 
-        return ToolResult(success=True, output=self._bounded_output(parts()))
+        def build_notice() -> str:
+            return self._truncation_notice(
+                total_turns=total,
+                selected_turns=filtered_indices,
+                is_search=bool(search),
+                stopped_turn=cursor["turn"],
+                stopped_message=cursor["message"] or 0,
+                turn_message_count=cursor["turn_message_count"] or 0,
+                include_tool_results=include_tool_results,
+            )
+
+        return ToolResult(success=True, output=self._bounded_output(parts(), notice_factory=build_notice))
+
+    @classmethod
+    def _searchable_text(cls, msg: dict[str, Any]) -> str:
+        """Extract visible searchable text from string or multi-block content."""
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return ""
+        role = msg.get("role", "")
+        if role == "assistant":
+            pieces = [
+                block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
+                for block in content
+                if not isinstance(block, dict)
+                or block.get("type") not in cls._NON_TEXT_ASSISTANT_BLOCK_TYPES
+            ]
+            return "\n".join(p for p in pieces if p)
+        pieces = [
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+            if not isinstance(block, dict) or block.get("type") not in cls._PRIVATE_BLOCK_TYPES
+        ]
+        return " ".join(p for p in pieces if p)
+
+    @staticmethod
+    def _format_turn_list(turn_numbers: list[int], max_items: int = 20) -> str:
+        if len(turn_numbers) <= max_items:
+            return ", ".join(str(t) for t in turn_numbers)
+        shown = ", ".join(str(t) for t in turn_numbers[:max_items])
+        return f"{shown}, ... (+{len(turn_numbers) - max_items} more)"
+
+    @classmethod
+    def _truncation_notice(
+        cls,
+        *,
+        total_turns: int,
+        selected_turns: list[int],
+        is_search: bool,
+        stopped_turn: int | None,
+        stopped_message: int,
+        turn_message_count: int,
+        include_tool_results: bool,
+    ) -> str:
+        details = [f"{total_turns} total turns"]
+        if is_search and selected_turns:
+            details.append(f"matching turns: {cls._format_turn_list(selected_turns)}")
+        if stopped_turn is not None:
+            if stopped_message > 0:
+                details.append(f"stopped in turn {stopped_turn} at message {stopped_message} of {turn_message_count}")
+            else:
+                details.append(f"stopped in turn {stopped_turn}")
+        remaining = [
+            t for t in selected_turns
+            if stopped_turn is not None and (t > stopped_turn if stopped_message > 0 else t >= stopped_turn)
+        ]
+        hints: list[str] = []
+        if stopped_turn is not None and 0 < stopped_message < turn_message_count:
+            next_msg = stopped_message + 1
+            hints.append(
+                f"continue turn {stopped_turn} with start_turn={stopped_turn}, "
+                f"end_turn={stopped_turn}, message_offset={next_msg}"
+            )
+        if remaining:
+            hints.append(
+                f"read remaining turns ({cls._format_turn_list(remaining)}) "
+                f"with start_turn={remaining[0]}"
+            )
+        if include_tool_results:
+            hints.append("or pass include_tool_results=false to skip tool result bodies")
+        guidance = f" To read more: {'; '.join(hints)}." if hints else ""
+        return (
+            f"\n\n[Output truncated: incomplete formatted transcript ({'; '.join(details)}). "
+            f"Search selects turns; matching text may be omitted.{guidance} "
+            f"Canonical history is unchanged.]"
+        )
 
     @staticmethod
     def _json_length(text: str) -> int:
@@ -324,6 +459,8 @@ class ReadTranscriptTool:
         Slice before encoding, so a giant source string is never fully encoded.
         Every character costs at least one byte in this representation.
         """
+        if budget <= 0:
+            return ""
         candidate = text[:budget]
         if self._json_length(candidate) <= budget:
             return candidate
@@ -336,7 +473,12 @@ class ReadTranscriptTool:
                 high = middle - 1
         return candidate[:low]
 
-    def _bounded_output(self, parts: Iterable[str]) -> str:
+    def _bounded_output(
+        self,
+        parts: Iterable[str],
+        *,
+        notice_factory: Any = None,
+    ) -> str:
         budget = self._MAX_OUTPUT_JSON_BYTES - 2  # JSON string quotes
         remaining = budget
         kept: list[str] = []
@@ -346,10 +488,19 @@ class ReadTranscriptTool:
             remaining -= self._json_length(prefix)
             if len(prefix) != len(part):
                 # Reclaim room for the full notice from an already bounded view.
+                notice = (
+                    notice_factory()
+                    if callable(notice_factory)
+                    else (
+                        "\n\n[Output truncated: incomplete formatted transcript; "
+                        "the last displayed turn may be partial and later content is omitted. "
+                        "Canonical history is unchanged.]"
+                    )
+                )
                 output = "".join(kept)
                 return (
-                    self._json_prefix(output, budget - self._json_length(self._OUTPUT_NOTICE))
-                    + self._OUTPUT_NOTICE
+                    self._json_prefix(output, budget - self._json_length(notice))
+                    + notice
                 )
         return "".join(kept)
 
@@ -430,8 +581,7 @@ class ReadTranscriptTool:
         return turns
 
     def reset_rate_limit(self) -> None:
-        """Reset the per-turn call counter to zero."""
-        self._calls_this_turn = 0
+        """No-op kept for backwards compatibility; transcript reads are not rate-limited."""
 
     def _format_turns(self, turns: list[list[dict]], start_turn: int) -> str:
         """Bounded view with turn/role labels; tool-result IDs remain visible."""
@@ -446,11 +596,35 @@ class ReadTranscriptTool:
 
         return self._bounded_output(parts())
 
-    def _iter_turn_parts(self, turn_messages: list[dict], turn_num: int) -> Iterator[str]:
-        """Yield labels and content separately, without copying giant results."""
-        yield f"--- Turn {turn_num} ---"
-        for msg in turn_messages:
+    def _iter_turn_parts(
+        self,
+        turn_messages: list[dict],
+        turn_num: int,
+        *,
+        include_tool_results: bool = True,
+        message_offset: int = 1,
+        cursor: dict[str, int | None] | None = None,
+    ) -> Iterator[str]:
+        """Yield labels and content incrementally, without copying giant results."""
+        if message_offset > 1:
+            if message_offset > len(turn_messages):
+                yield (
+                    f"--- Turn {turn_num} (no messages at offset {message_offset}; "
+                    f"turn has {len(turn_messages)} message(s)) ---"
+                )
+                return
+            yield f"--- Turn {turn_num} (from message {message_offset} of {len(turn_messages)}) ---"
+        else:
+            yield f"--- Turn {turn_num} ---"
+
+        for msg_num, msg in enumerate(turn_messages, 1):
+            if msg_num < message_offset:
+                continue
             role = msg.get("role", "unknown")
+            if not include_tool_results and role == "tool":
+                continue
+            if cursor is not None:
+                cursor["message"] = msg_num
             content = msg.get("content", "")
 
             if role == "tool":
@@ -469,20 +643,19 @@ class ReadTranscriptTool:
                 shown_tc_ids: set[str] = set()
                 blocks = content if isinstance(content, list) else []
                 if isinstance(content, list):
-                    # Keep text before calls as before, but join only its bounded
-                    # prefix, never the complete potentially enormous text.
-                    text_parts = (
-                        block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
-                        for block in blocks
-                        if not isinstance(block, dict) or block.get("type") not in (
-                            "tool_call", "tool_use", "thinking", "reasoning", "redacted_thinking"
-                        )
-                    )
-                    content = self._truncate_parts((text for text in text_parts if text), "\n")
+                    emitted_text = False
+                    for block in blocks:
+                        if isinstance(block, dict) and block.get("type") in self._NON_TEXT_ASSISTANT_BLOCK_TYPES:
+                            continue
+                        part = block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
+                        if not part:
+                            continue
+                        yield "\n[assistant] " if not emitted_text else "\n"
+                        emitted_text = True
+                        yield part
                 elif content:
-                    content = self._truncate_content(content)
-                if content:
-                    yield f"\n[assistant] {content}"
+                    yield "\n[assistant] "
+                    yield content
 
                 # Render each content-block call only when the budget reaches it.
                 for block in blocks:
@@ -493,8 +666,8 @@ class ReadTranscriptTool:
                     if tc_id:
                         shown_tc_ids.add(tc_id)
                     inp_str = json.dumps(block.get("input", {}), separators=(",", ":"))
-                    if len(inp_str) > 500:
-                        inp_str = inp_str[:500] + "..."
+                    if len(inp_str) > self._MAX_TOOL_ARG_LENGTH:
+                        inp_str = inp_str[:self._MAX_TOOL_ARG_LENGTH] + "..."
                     yield f"\n[tool_call: {name}({inp_str})]"
 
                 # Also emit tool_calls field entries not already shown.
@@ -523,49 +696,16 @@ class ReadTranscriptTool:
                             inp_str = inp
                         else:
                             inp_str = json.dumps(inp, separators=(",", ":"))
-                    if len(inp_str) > 500:
-                        inp_str = inp_str[:500] + "..."
+                    if len(inp_str) > self._MAX_TOOL_ARG_LENGTH:
+                        inp_str = inp_str[:self._MAX_TOOL_ARG_LENGTH] + "..."
                     yield f"\n[tool_call: {name}({inp_str})]"
 
             else:
+                yield f"\n[{role}] "
                 if isinstance(content, list):
-                    content = self._truncate_parts((
-                        b.get("text", "") if isinstance(b, dict) else str(b)
-                        for b in content
-                    ), " ")
-                else:
-                    content = self._truncate_content(content)
-                yield f"\n[{role}] {content}"
-
-    def _truncate_parts(self, parts: Iterable[str], separator: str) -> str:
-        """Preserve the existing text-prefix/total-count view without a full join."""
-        kept: list[str] = []
-        total = 0
-        for index, part in enumerate(parts):
-            if index:
-                if total < self._MAX_CONTENT_LENGTH:
-                    kept.append(separator[:self._MAX_CONTENT_LENGTH - total])
-                total += len(separator)
-            if total < self._MAX_CONTENT_LENGTH:
-                kept.append(part[:self._MAX_CONTENT_LENGTH - total])
-            total += len(part)
-        output = "".join(kept)
-        if total > self._MAX_CONTENT_LENGTH:
-            output += f"... [truncated \u2014 {total:,} chars total]"
-        return output
-
-    def _truncate_content(self, content: str) -> str:
-        """Truncate content that exceeds _MAX_CONTENT_LENGTH.
-
-        Args:
-            content: The text to potentially truncate.
-
-        Returns:
-            The original content if it fits within the limit, or a truncated
-            version with a note showing the original character count.
-        """
-        if len(content) <= self._MAX_CONTENT_LENGTH:
-            return content
-        total = len(content)
-        truncated = content[: self._MAX_CONTENT_LENGTH]
-        return f"{truncated}... [truncated \u2014 {total:,} chars total]"
+                    for index, block in enumerate(content):
+                        if index:
+                            yield " "
+                        yield block.get("text", "") if isinstance(block, dict) else str(block)
+                elif content:
+                    yield content

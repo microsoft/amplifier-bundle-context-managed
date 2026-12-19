@@ -68,12 +68,17 @@ This does not convert Legacy summary markers into Boundary checkpoints.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `rate_limit_per_turn` | 3 | Maximum transcript calls per iteration. |
 | `legacy_transcript_paths` | none | Host-approved archive ID map, separate from host canonical history. Each entry is a transcript path string or `{transcript, original_tool_results?, tool_results?}`. |
 
-Ordinary turn-range/search retrieval formats host canonical history for display.
-Message text and tool arguments can be truncated; this interface does not promise
-complete raw messages. Explicit archive reads use the separate contract below.
+`rate_limit_per_turn` is accepted and ignored for backwards compatibility;
+transcript reads are no longer rate-limited per turn.
+
+Ordinary turn-range/tail/search retrieval formats host canonical history for
+display within a 100,000-byte per-response JSON budget, with optional
+`include_tool_results` and `message_offset` controls to skip verbose tool output
+or continue reading inside an oversized turn. Tool arguments can be truncated;
+this interface does not promise complete raw messages. Explicit archive reads
+use the separate contract below.
 
 ### Legacy archive usage
 
@@ -84,7 +89,6 @@ configuration, never tool-call arguments. For example:
 tools:
   - module: tool-transcript
     config:
-      rate_limit_per_turn: 3
       legacy_transcript_paths:
         saved: /srv/archives/session/context-managed/transcript.jsonl
         relocated:
