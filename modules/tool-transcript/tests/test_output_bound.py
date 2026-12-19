@@ -139,22 +139,41 @@ async def test_single_oversized_first_message_discloses_unpageable_and_hints_nex
 
 
 @pytest.mark.asyncio
-async def test_notice_reclaim_past_trailing_boundary_points_to_trimmed_message():
-    # Message 1 takes ~99,850 bytes (fits on its own), message 2 starts right before 100K,
-    # message 3 overflows; reclaiming space for the notice trims back into message 1, so the
-    # notice must NOT falsely claim message 1 alone exceeds 100K and must recommend re-reading it.
+async def test_notice_reclaim_past_trailing_boundary_advances_without_repeating():
+    import re
+    # Message 1 takes ~99,800 bytes (fits on its own), message 2 starts right before 100K,
+    # message 3 overflows; reclaiming space for the notice trims back into message 1.
+    # Because the current call is already single-turn at message_offset=1, the notice must
+    # disclose the trimmed tail and advance to message_offset=2 (never repeat the same call).
     messages = [
         {"role": "user", "content": "U" * 99_800 + "_MSG1_SUFFIX"},
         {"role": "assistant", "content": "MSG2_UNIQUE_BODY"},
         {"role": "assistant", "content": "Z" * 5_000},
     ]
     tool = host_tool(messages)
-    first = await tool.execute({"start_turn": 1, "end_turn": 1})
-    assert first.success
-    assert_bounded(first.output)
-    assert "MSG2_UNIQUE_BODY" not in first.output
-    assert "alone exceeds" not in first.output
-    assert "message_offset=1" in first.output
+    seen_calls = set()
+    req = {"start_turn": 1, "end_turn": 1}
+    outputs = []
+    for _ in range(5):
+        key = (req.get("start_turn"), req.get("end_turn"), req.get("message_offset", 1))
+        assert key not in seen_calls, f"repeated non-progressing call: {key}"
+        seen_calls.add(key)
+        res = await tool.execute(req)
+        assert res.success
+        assert_bounded(res.output)
+        outputs.append(res.output)
+        match = re.search(r"start_turn=(\d+), end_turn=(\d+), message_offset=(\d+)", res.output)
+        if not match:
+            break
+        req = {
+            "start_turn": int(match.group(1)),
+            "end_turn": int(match.group(2)),
+            "message_offset": int(match.group(3)),
+        }
+    assert "alone exceeds" not in outputs[0]
+    assert "trimmed to fit the truncation notice" in outputs[0]
+    assert "message_offset=2" in outputs[0]
+    assert any("MSG2_UNIQUE_BODY" in out for out in outputs)
 
 
 @pytest.mark.asyncio

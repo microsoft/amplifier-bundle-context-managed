@@ -393,6 +393,12 @@ class ReadTranscriptTool:
                 and stream_state["first_msg"] == (stopped_turn, stopped_msg)
             )
             first_msg_alone_overflowed = is_first_emitted_msg and not stream_state["first_msg_complete"]
+            reread_would_repeat_call = (
+                stopped_turn is not None
+                and stopped_msg > 0
+                and filtered_indices == [stopped_turn]
+                and stopped_msg == message_offset
+            )
             return self._truncation_notice(
                 total_turns=total,
                 selected_turns=filtered_indices,
@@ -401,6 +407,7 @@ class ReadTranscriptTool:
                 stopped_message=stopped_msg,
                 turn_message_count=turn_msg_count,
                 first_msg_alone_overflowed=first_msg_alone_overflowed,
+                reread_would_repeat_call=reread_would_repeat_call,
                 include_tool_results=include_tool_results,
             )
 
@@ -459,6 +466,7 @@ class ReadTranscriptTool:
         stopped_message: int,
         turn_message_count: int,
         first_msg_alone_overflowed: bool,
+        reread_would_repeat_call: bool,
         include_tool_results: bool,
     ) -> str:
         details = [f"{total_turns} total turns"]
@@ -485,6 +493,17 @@ class ReadTranscriptTool:
                 if stopped_message < turn_message_count:
                     hints.append(
                         f"skip past it with start_turn={stopped_turn}, "
+                        f"end_turn={stopped_turn}, message_offset={stopped_message + 1}"
+                    )
+            elif reread_would_repeat_call:
+                oversized_single_note = (
+                    f" The tail of message {stopped_message} in turn {stopped_turn} was trimmed "
+                    f"to fit the truncation notice alongside later messages in this turn and "
+                    f"cannot be paged separately via message_offset."
+                )
+                if stopped_message < turn_message_count:
+                    hints.append(
+                        f"continue with start_turn={stopped_turn}, "
                         f"end_turn={stopped_turn}, message_offset={stopped_message + 1}"
                     )
             else:
