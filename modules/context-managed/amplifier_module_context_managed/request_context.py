@@ -1,6 +1,7 @@
 """Validate a compacted request without mechanically deleting or clipping history."""
 import copy
 import json
+import math
 
 from amplifier_core import ChatRequest, Message
 from amplifier_core.llm_errors import ContextLengthError
@@ -86,17 +87,30 @@ def _strip_media_payloads(dumped_request):
     return {**dumped_request, "messages": new_messages}, images
 
 
+def _serialized_media_aware_size(request):
+    dumped = request.model_dump(mode="json", exclude_none=True)
+    sanitized, image_count = _strip_media_payloads(dumped)
+    return (
+        len(json.dumps(sanitized, ensure_ascii=False).encode()),
+        len(request.messages),
+        image_count,
+    )
+
+
 def conservative_tokens(request):
     # Include structured tool arguments, tools and overlays when no authoritative
     # count exists. Strip raw base64 image bytes inside message content blocks so
     # screenshots use a bounded per-image allowance rather than 1 token per base64 byte.
-    dumped = request.model_dump(mode="json", exclude_none=True)
-    sanitized, image_count = _strip_media_payloads(dumped)
-    return (
-        len(json.dumps(sanitized, ensure_ascii=False).encode())
-        + 16 * len(request.messages)
-        + image_count * _IMAGE_TOKEN_ALLOWANCE
-    )
+    payload_bytes, message_count, image_count = _serialized_media_aware_size(request)
+    return payload_bytes + 16 * message_count + image_count * _IMAGE_TOKEN_ALLOWANCE
+
+
+def calibrated_floor_tokens(request):
+    # Media-aware, full-request heuristic floor (including tool args, nested results,
+    # tools, and overlays) at ~3 UTF-8 bytes/token: prevents gross under-reporting from
+    # estimate-only providers while avoiding 1-byte-per-token false rejections.
+    payload_bytes, message_count, image_count = _serialized_media_aware_size(request)
+    return math.ceil(payload_bytes / 3) + 16 * message_count + image_count * _IMAGE_TOKEN_ALLOWANCE
 
 
 class RequestContext(SimpleContextManager):
@@ -130,12 +144,23 @@ class RequestContext(SimpleContextManager):
         view = await self._view()
         budget = self._calculate_budget(token_budget, provider)
         request = ChatRequest(messages=[Message(**row) for row in view])
-        count = conservative_tokens(request) if conservative else self._estimate_tokens(public_messages(view))
         fits, decision = await request_fits(provider, request)
         if decision:
-            count = (max(count, decision["input_tokens"]) if conservative
-                     and decision["measurement_kind"] != "provider_count" else decision["input_tokens"])
+            # Trust exact provider_count decisions directly; for estimate-only
+            # decisions, enforce a media-aware calibrated floor (~3 UTF-8 bytes/token)
+            # so naive estimate-only providers cannot drop the local size estimate to 0.
+            if decision.get("measurement_kind") == "provider_count":
+                count = decision["input_tokens"]
+            else:
+                floor = (
+                    calibrated_floor_tokens(request)
+                    if conservative
+                    else self._estimate_tokens(public_messages(view))
+                )
+                count = max(decision["input_tokens"], floor)
             budget = min(budget, decision["input_limit_tokens"])
+        else:
+            count = conservative_tokens(request) if conservative else self._estimate_tokens(public_messages(view))
         if not fits or count > budget:
             self._oversize(count, budget)
         return view
@@ -161,10 +186,8 @@ class RequestContext(SimpleContextManager):
                 outcome = "reduced_output"
             if decision["estimated_input_tokens"] > decision["input_limit_tokens"]:
                 self._oversize(decision["estimated_input_tokens"], decision["input_limit_tokens"])
-        if decision is None or conservative and measurement is None:
+        if decision is None:
             budget = self._calculate_budget(None, provider)
-            if decision is not None:
-                budget = min(budget, decision["input_limit_tokens"])
             if conservative:
                 if not isinstance(attempt["dispatch"], ChatRequest):
                     raise TypeError("Conservative fitting requires the exact ChatRequest dispatch")
@@ -175,6 +198,18 @@ class RequestContext(SimpleContextManager):
                 self._oversize(count, budget)
         else:
             budget = decision["input_limit_tokens"]
+            # Enforce explicit max_tokens only on continuation/conservative admission
+            # where an omission recovery path exists (and preserve reduced_output relief).
+            if self.max_tokens is not None and conservative and outcome != "reduced_output":
+                cap = self._calculate_budget(None, provider) if measurement is None else self.max_tokens
+                budget = min(budget, cap)
+            effective_count = decision["estimated_input_tokens"]
+            if measurement is None and conservative:
+                if not isinstance(attempt["dispatch"], ChatRequest):
+                    raise TypeError("Conservative fitting requires the exact ChatRequest dispatch")
+                effective_count = max(effective_count, calibrated_floor_tokens(attempt["dispatch"]))
+            if effective_count > budget:
+                self._oversize(effective_count, budget)
         return {"base_view": view, "final_attempt": attempt, "outcome": outcome,
                 "measured_before": measurement[0] if measurement else None,
                 "measured_after": measurement[0] if measurement else None,

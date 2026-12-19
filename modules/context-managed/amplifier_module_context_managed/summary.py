@@ -335,7 +335,7 @@ async def request_fits(provider, request, *, output_reserve=None):
     check = getattr(provider, "request_budget", None)
     if not callable(check):
         return True, None
-    decision = check(request, context_estimate=len(request.messages[-1].content))
+    decision = check(request, context_estimate=0)
     if inspect.isawaitable(decision):
         decision = await decision
     if not isinstance(decision, dict):
