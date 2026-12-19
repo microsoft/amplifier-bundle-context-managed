@@ -34,13 +34,18 @@ def estimate_pressure(fitter, messages):
 
 
 def transient_count_unavailable(error):
-    """Classify count outages, including OpenAI providers predating the shared flag."""
+    """Classify count outages, including OpenAI providers and RequestMeasurementUnavailable."""
     if getattr(error, "context_count_unavailable", False) is True:
         return True
+    diagnostic = getattr(error, "count_failure", None)
+    if isinstance(diagnostic, dict):
+        if diagnostic.get("retryable") is False:
+            return False
+        if diagnostic.get("kind") == "measurement_unavailable":
+            return True
     if (type(error).__module__, type(error).__name__) != (
             "amplifier_module_provider_openai._token_count", "TokenCountError"):
         return False
-    diagnostic = getattr(error, "count_failure", None)
     return (isinstance(diagnostic, dict) and diagnostic.get("retryable") is True
             and diagnostic.get("category") in {"timeout", "connection", "rate_limit", "service"})
 

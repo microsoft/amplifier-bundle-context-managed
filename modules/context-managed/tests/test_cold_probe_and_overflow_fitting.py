@@ -4,9 +4,9 @@ provider_overflow tail narrowing, calibrated provider_estimate fitting, and soft
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
-from types import SimpleNamespace
 
 import pytest
 from amplifier_core import ChatRequest, ChatResponse, Message, TextBlock
@@ -384,10 +384,9 @@ async def test_softer_three_quarter_omission_rung_retains_more_history_than_half
 
 
 @pytest.mark.asyncio
-async def test_request_fits_passes_token_estimate_not_raw_last_message_char_count():
-    """summary.py:request_fits() must pass estimated tokens (~chars/4 across all messages),
-    never raw len(messages[-1].content) characters (which 4x-inflated string tool outputs
-    and returned block count for list-of-blocks messages).
+async def test_request_fits_passes_zero_context_estimate_not_raw_last_message_chars():
+    """summary.py:request_fits() passes context_estimate=0 (matching boundary.py),
+    never raw len(messages[-1].content) characters.
     """
     from amplifier_module_context_managed.summary import request_fits
 
@@ -412,14 +411,268 @@ async def test_request_fits_passes_token_estimate_not_raw_last_message_char_coun
     fits, decision = await request_fits(provider, req_str)
     assert fits is True
     assert decision is not None
-    # 120,000 chars / 4 = 30,000 tokens (NOT 100,000 raw chars of the last message!)
-    assert seen_estimates[-1] == 30_000
+    assert seen_estimates[-1] == 0
 
-    req_blocks = ChatRequest(messages=[
-        Message(role="user", content=[TextBlock(text="A" * 4_000), TextBlock(text="B" * 4_000)]),
+
+@pytest.mark.asyncio
+async def test_naive_estimate_only_provider_cannot_bypass_hard_fit_with_large_tool_args():
+    """Astra B1 regression: an estimate-only provider that echoes a tiny context_estimate
+    must NOT bypass conservative hard-fit safety when structured tool arguments are huge.
+    """
+    class NaiveEstimateProvider:
+        def get_info(self):
+            return {"defaults": {"context_window": 8_192, "max_output_tokens": 2_048}}
+
+        def request_budget(self, request, *, context_estimate=0, **kwargs):
+            return {
+                "estimated_input_tokens": max(context_estimate, 5),
+                "input_limit_tokens": 4_096,
+                "max_output_tokens": 2_048,
+                "context_token_budget": 4_096,
+                "context_window_tokens": 8_192,
+            }
+
+    rows = [
+        {"role": "system", "content": "ok"},
+        {"role": "user", "content": "run"},
+        {
+            "role": "assistant",
+            "content": "calling",
+            "tool_calls": [{"id": "c1", "name": "write", "arguments": {"body": "A" * 300_000}}],
+        },
+    ]
+    rc = RequestContext()
+    await rc.set_messages(rows)
+    with pytest.raises(ContextLengthError):
+        await rc.get_messages_for_request_retaining(
+            retain_contents=[], provider=NaiveEstimateProvider(), hard_fit=True, conservative=True
+        )
+
+
+@pytest.mark.asyncio
+async def test_explicit_max_tokens_cap_enforced_even_on_exact_provider_count():
+    """Astra B2 regression: when base history fits max_tokens locally but assembled dispatch
+    (with tools/overlays) gets an exact provider_count exceeding max_tokens, reject it.
+    """
+    rows = [
+        {"role": "system", "content": "Required instructions"},
+        {"role": "user", "content": "Short question"},
+    ]
+    ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "max_tokens": 16_000,
+        "compaction_notice_enabled": False,
+    })
+    await ctx.set_messages(rows)
+    provider = ColdWarmProvider(real_window=100_000, real_output=10_000)
+
+    async def count(view):
+        req = ChatRequest(messages=[Message(**r) for r in view])
+        return {
+            "dispatch": req,
+            "budget_decision": {
+                "estimated_input_tokens": 20_000,
+                "input_limit_tokens": 90_000,
+                "max_output_tokens": 10_000,
+                "measurement": {"kind": "provider_count", "source": "fixture", "input_tokens": 20_000},
+            },
+        }
+
+    with pytest.raises(ContextLengthError) as exc_info:
+        await ctx.get_measured_request_view(provider=provider, retain_contents=[], count_view=count)
+    assert exc_info.value.context_input_limit == 16_000
+
+
+@pytest.mark.asyncio
+async def test_cold_probe_propagates_non_retryable_count_failure_and_blocks_unmeasured_fallback():
+    """Astra B3 regression:
+    1. A permanent (retryable=False) count_failure on a cold uncheckpointed probe must propagate
+       instead of triggering silent history omission.
+    2. A transient count failure on a cold probe must still require an exact measurement on
+       subsequent candidates (never admitting an unmeasured chopped continuation).
+    """
+    rows = [
+        {"role": "system", "content": "Required instructions"},
+        {"role": "user", "content": "Long task"},
+    ]
+    for idx in range(20):
+        rows.extend(_tool_exchange(f"c-{idx}", "x" * 45_000, assistant_text=f"Step {idx}"))
+    rows.append({"role": "user", "content": "Continue."})
+
+    # Part 1: permanent retryable=False failure propagates.
+    ctx_perm = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await ctx_perm.set_messages(rows)
+    provider = ColdWarmProvider(real_window=1_000_000, real_output=65_536)
+
+    class PermanentCountError(RuntimeError):
+        def __init__(self):
+            super().__init__("invalid request payload")
+            self.count_failure = {"category": "invalid_request", "retryable": False}
+
+    async def count_perm(view):
+        raise PermanentCountError()
+
+    with pytest.raises(PermanentCountError):
+        await ctx_perm.get_measured_request_view(provider=provider, retain_contents=[], count_view=count_perm)
+
+    # Part 2: transient outage on cold probe followed by budget_decision=None must fail closed.
+    ctx_trans = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await ctx_trans.set_messages(rows)
+
+    class TransientCountError(RuntimeError):
+        def __init__(self):
+            super().__init__("temporary timeout")
+            self.context_count_unavailable = True
+
+    first = True
+
+    async def count_trans_then_unmeasured(view):
+        nonlocal first
+        if first:
+            first = False
+            raise TransientCountError()
+        return {"dispatch": ChatRequest(messages=[Message(**r) for r in view]), "budget_decision": None}
+
+    with pytest.raises(TransientCountError):
+        await ctx_trans.get_measured_request_view(
+            provider=provider, retain_contents=[], count_view=count_trans_then_unmeasured
+        )
+
+
+@pytest.mark.asyncio
+async def test_narrowed_overflow_boundary_validates_on_stop_resume_and_host_journal():
+    """Fable B1 regression: a boundary narrowed to keep_recent=1 on provider_overflow
+    must pass later boundary re-validation both on Stop-then-resume AND with a host
+    context.summary_journal capability.
+    """
+    class MultiPartProvider:
+        name = "chat-completions"
+        default_model = "Qwen4-35B-A3B"
+
+        def __init__(self, *, cancel_on_call: int | None = None):
+            self.calls = 0
+            self.cancel_on_call = cancel_on_call
+
+        def get_info(self):
+            return {
+                "id": "chat-completions",
+                "defaults": {
+                    "model": "Qwen4-35B-A3B",
+                    "context_window": 131_072,
+                    "max_output_tokens": 32_768,
+                },
+            }
+
+        def request_budget(self, request, *, context_estimate=0, **kwargs):
+            raw_bytes = len(request.model_dump_json().encode("utf-8"))
+            est = max(context_estimate, math.ceil(raw_bytes / 2.2))
+            limit = 40_000 if (request.metadata or {}).get("purpose") == "context-compaction" else 50_000
+            return {
+                "estimated_input_tokens": est,
+                "input_limit_tokens": limit,
+                "max_output_tokens": 8_192,
+                "context_token_budget": limit,
+                "context_window_tokens": 131_072,
+            }
+
+        async def complete(self, request, **kwargs):
+            self.calls += 1
+            if self.cancel_on_call is not None and self.calls == self.cancel_on_call:
+                raise asyncio.CancelledError()
+            return ChatResponse(content=[TextBlock(text=f"Summary part {self.calls}")])
+
+    rows: list[dict] = [
+        {"role": "system", "content": "S" * 4_000},
+        {"role": "user", "content": "Initial task"},
+        {"role": "assistant", "content": "Ready"},
+        {"role": "user", "content": "Do multi-step work"},
+    ]
+    for idx in range(9):
+        rows.extend(_tool_exchange(f"step-{idx}", "Z" * 30_000, assistant_text=f"Step {idx}"))
+
+    # Scenario 1: Stop during multi-part summary, then resume succeeds through narrowed boundary.
+    ctx_resume = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await ctx_resume.set_messages(rows)
+    p_cancel = MultiPartProvider(cancel_on_call=2)
+    with pytest.raises(asyncio.CancelledError):
+        await ctx_resume.get_messages_for_request_retaining(retain_contents=[], provider=p_cancel, hard_fit=False)
+    assert ctx_resume._summary_progress is not None
+    saved_boundary = ctx_resume._summary_progress["source_revision"]["messages"]
+    assert saved_boundary == len(rows) - 2  # keep_recent=1 narrowed boundary
+
+    p_ok = MultiPartProvider()
+    view_resumed = await ctx_resume.get_messages_for_request_retaining(retain_contents=[], provider=p_ok, hard_fit=False)
+    assert ctx_resume.summary is not None
+    assert ctx_resume.summary[0] == saved_boundary
+    assert isinstance(view_resumed, list)
+
+    # Scenario 2: Host summary_journal capability validates and commits narrowed boundary cleanly.
+    journal_calls: list[int] = []
+
+    async def fake_reserve(report):
+        return None
+
+    async def fake_confirm(report, text):
+        return None
+
+    async def fake_journal_opener(*, provider, summarizer, through, policy):
+        journal_calls.append(through)
+        return {"through": through, "reserve": fake_reserve, "confirm": fake_confirm}
+
+    ctx_journal = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    ctx_journal._host_capability = lambda name: fake_journal_opener if name == "context.summary_journal" else None
+    await ctx_journal.set_messages(rows)
+    p_journal = MultiPartProvider()
+    view_journal = await ctx_journal.get_messages_for_request_retaining(
+        retain_contents=[], provider=p_journal, hard_fit=False
+    )
+    assert journal_calls == [len(rows) - 2]
+    assert ctx_journal.summary is not None
+    assert ctx_journal.summary[0] == len(rows) - 2
+    assert isinstance(view_journal, list)
+
+
+@pytest.mark.asyncio
+async def test_tiny_window_negative_allowance_raises_context_length_error_not_none():
+    """Fable B2 regression: when a tiny-window model produces a non-positive allowance
+    and token_budget is None, get_messages_for_request_retaining must raise
+    ContextLengthError rather than returning None.
+    """
+    from types import SimpleNamespace
+
+    class TinyProvider:
+        def get_info(self):
+            return SimpleNamespace(id="tiny", defaults={"context_window": 4_096, "max_output_tokens": 2_048})
+
+    ctx = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await ctx.set_messages([
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello " * 50},
     ])
-    fits_blocks, _ = await request_fits(provider, req_blocks)
-    assert fits_blocks is True
-    # 8,000 chars / 4 = 2,000 tokens (NOT 2 = len(list)!)
-    assert seen_estimates[-1] == 2_000
+    with pytest.raises(ContextLengthError):
+        await ctx.get_messages_for_request_retaining(
+            retain_contents=[], provider=TinyProvider(), hard_fit=False
+        )
+
 

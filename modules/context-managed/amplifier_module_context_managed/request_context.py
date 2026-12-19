@@ -1,6 +1,7 @@
 """Validate a compacted request without mechanically deleting or clipping history."""
 import copy
 import json
+import math
 
 from amplifier_core import ChatRequest, Message
 from amplifier_core.llm_errors import ContextLengthError
@@ -86,17 +87,31 @@ def _strip_media_payloads(dumped_request):
     return {**dumped_request, "messages": new_messages}, images
 
 
+def _serialized_media_aware_size(request):
+    dumped = request.model_dump(mode="json", exclude_none=True)
+    sanitized, image_count = _strip_media_payloads(dumped)
+    return (
+        len(json.dumps(sanitized, ensure_ascii=False).encode()),
+        len(request.messages),
+        image_count,
+    )
+
+
 def conservative_tokens(request):
     # Include structured tool arguments, tools and overlays when no authoritative
     # count exists. Strip raw base64 image bytes inside message content blocks so
     # screenshots use a bounded per-image allowance rather than 1 token per base64 byte.
-    dumped = request.model_dump(mode="json", exclude_none=True)
-    sanitized, image_count = _strip_media_payloads(dumped)
-    return (
-        len(json.dumps(sanitized, ensure_ascii=False).encode())
-        + 16 * len(request.messages)
-        + image_count * _IMAGE_TOKEN_ALLOWANCE
-    )
+    payload_bytes, message_count, image_count = _serialized_media_aware_size(request)
+    return payload_bytes + 16 * message_count + image_count * _IMAGE_TOKEN_ALLOWANCE
+
+
+def calibrated_floor_tokens(request):
+    # Media-aware, full-request floor (including tool args, nested results, tools,
+    # and overlays) used when a provider returns an estimate-only budget rather than
+    # an authoritative provider_count: ~3 UTF-8 bytes/token avoids 1-byte/token false
+    # rejections while still blocking naive estimate-only under-reports fail-closed.
+    payload_bytes, message_count, image_count = _serialized_media_aware_size(request)
+    return math.ceil(payload_bytes / 3) + 16 * message_count + image_count * _IMAGE_TOKEN_ALLOWANCE
 
 
 class RequestContext(SimpleContextManager):
@@ -133,10 +148,14 @@ class RequestContext(SimpleContextManager):
         count = conservative_tokens(request) if conservative else self._estimate_tokens(public_messages(view))
         fits, decision = await request_fits(provider, request)
         if decision:
-            # Trust a provider's calibrated request_budget() estimate rather than
-            # overriding it with 1 token per UTF-8 byte; conservative_tokens()
-            # remains the hard safety bound when no provider budget exists.
-            count = decision["input_tokens"]
+            # Trust exact provider_count decisions directly; for estimate-only
+            # decisions under conservative fitting, enforce a calibrated full-request
+            # floor (~3 UTF-8 bytes/token) so naive estimates cannot bypass hard-fit
+            # safety while avoiding 1-byte-per-token false rejections.
+            if conservative and decision.get("measurement_kind") != "provider_count":
+                count = max(decision["input_tokens"], calibrated_floor_tokens(request))
+            else:
+                count = decision["input_tokens"]
             budget = min(budget, decision["input_limit_tokens"])
         if not fits or count > budget:
             self._oversize(count, budget)
@@ -175,10 +194,16 @@ class RequestContext(SimpleContextManager):
                 self._oversize(count, budget)
         else:
             budget = decision["input_limit_tokens"]
-            if measurement is None and self.max_tokens is not None:
-                budget = min(budget, self._calculate_budget(None, provider))
-                if decision["estimated_input_tokens"] > budget:
-                    self._oversize(decision["estimated_input_tokens"], budget)
+            if self.max_tokens is not None and outcome != "reduced_output":
+                cap = self._calculate_budget(None, provider) if measurement is None else self.max_tokens
+                budget = min(budget, cap)
+            effective_count = decision["estimated_input_tokens"]
+            if measurement is None and conservative:
+                if not isinstance(attempt["dispatch"], ChatRequest):
+                    raise TypeError("Conservative fitting requires the exact ChatRequest dispatch")
+                effective_count = max(effective_count, calibrated_floor_tokens(attempt["dispatch"]))
+            if effective_count > budget:
+                self._oversize(effective_count, budget)
         return {"base_view": view, "final_attempt": attempt, "outcome": outcome,
                 "measured_before": measurement[0] if measurement else None,
                 "measured_after": measurement[0] if measurement else None,

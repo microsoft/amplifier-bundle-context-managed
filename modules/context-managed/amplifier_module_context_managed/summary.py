@@ -330,28 +330,12 @@ def summary_request(prompt, source, previous, config):
     )
 
 
-def _estimate_request_tokens(request):
-    """Estimate text tokens across request messages for provider.request_budget(context_estimate=...)."""
-    chars = 0
-    for message in getattr(request, "messages", ()) or ():
-        content = getattr(message, "content", None)
-        if isinstance(content, str):
-            chars += len(content)
-        elif isinstance(content, list):
-            for block in content:
-                text = getattr(block, "text", None) if not isinstance(block, dict) else block.get("text")
-                if isinstance(text, str):
-                    chars += len(text)
-    return chars // 4
-
-
-async def request_fits(provider, request, *, output_reserve=None, context_estimate=None):
+async def request_fits(provider, request, *, output_reserve=None):
     """Use the provider's assembled-request budget when it supports one."""
     check = getattr(provider, "request_budget", None)
     if not callable(check):
         return True, None
-    estimate = _estimate_request_tokens(request) if context_estimate is None else int(context_estimate)
-    decision = check(request, context_estimate=max(0, estimate))
+    decision = check(request, context_estimate=0)
     if inspect.isawaitable(decision):
         decision = await decision
     if not isinstance(decision, dict):

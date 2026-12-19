@@ -341,8 +341,11 @@ class BoundaryContextManager:
         from .polling import compact_polling
         return project_interrupted(compact_polling(rows, retain), unknown)
 
-    def _boundary(self, messages, retain, *, ceiling=None, keep_recent=4):
-        return max(self._boundaries(messages, retain, ceiling=ceiling, keep_recent=keep_recent), default=0)
+    def _boundary(self, messages, retain, *, ceiling=None, keep_recent=None):
+        # Validating an already-chosen boundary (ceiling is not None) must accept
+        # boundaries narrowed to keep_recent=1 on provider_overflow.
+        effective_keep = (1 if ceiling is not None else 4) if keep_recent is None else keep_recent
+        return max(self._boundaries(messages, retain, ceiling=ceiling, keep_recent=effective_keep), default=0)
 
     def _boundaries(self, messages, retain, *, ceiling=None, keep_recent=4):
         turns = [i for i, row in enumerate(messages) if self._human(row)]
@@ -1644,7 +1647,8 @@ class BoundaryContextManager:
                 checkpoint = copy.deepcopy(self._checkpoint_state())
                 return await self._fit_continuation(fit, retain, guard, operations, token_budget,
                     provider, None, prompt, omit_full=True, select_first=True,
-                    checkpoint_rows=checkpoint_rows, messages=messages, provider_overflow=reason == "provider_overflow")
+                    checkpoint_rows=checkpoint_rows, messages=messages,
+                    provider_overflow=reason == "provider_overflow", measurement=measurement)
 
             try:
                 try:
@@ -1672,6 +1676,7 @@ class BoundaryContextManager:
                     result = await self._fit_continuation(
                         fit, retain, guard, operations, token_budget, provider, error, prompt,
                         select_first=after_turn, provider_overflow=reason == "provider_overflow",
+                        measurement=measurement,
                         omit_full=(after_turn or reason == "provider_overflow"
                             or isinstance(error, CompactionError) and error.code == "ordinary_pressure_unavailable"))
                 guard()
@@ -1682,7 +1687,8 @@ class BoundaryContextManager:
 
     async def _fit_continuation(self, fit, retain, guard, operations, token_budget, provider,
                                 first_error, prompt, *, omit_full=False, select_first=False,
-                                checkpoint_rows=None, messages=None, provider_overflow=False):
+                                checkpoint_rows=None, messages=None, provider_overflow=False,
+                                measurement=None):
         """Select whole settled exchanges; never make the latest input a tail boundary."""
         if messages is None:
             messages = copy.deepcopy(self.messages)
@@ -1721,12 +1727,13 @@ class BoundaryContextManager:
             except Exception as error:
                 guard()
                 if not (isinstance(error, ContextLengthError) and hasattr(error, "context_input_limit")
-                        or select_first and transient_count_unavailable(error)
-                        or (probe_only and (
-                            isinstance(getattr(error, "count_failure", None), dict)
-                            or transient_count_unavailable(error)
-                        ))):
+                        or (select_first or probe_only) and transient_count_unavailable(error)):
                     raise
+                if probe_only and measurement is not None and transient_count_unavailable(error):
+                    # Ensure a transient count outage on a cold probe activates the
+                    # exact-measurement safeguard for any subsequent candidate.
+                    if getattr(measurement, "pressure_error", None) is None:
+                        measurement.pressure_error = error
                 last_error = error
                 return None
             guard()
@@ -1744,12 +1751,19 @@ class BoundaryContextManager:
         # over-limit measurement until a new checkpoint lands; never re-expand
         # mid-turn back to an over-limit checkpoint, and never stay stuck after a
         # transient count failure or fallback-budget pick.
-        checkpoint_proved_over_limit = False
-        full_rows = self._project(messages, retain, carry, unknown)
-        base_rows = checkpoint_rows if checkpoint_rows is not None else full_rows
+        base_proved_over_limit = False
+        projected_full_cache = None
+
+        def projected_full():
+            nonlocal projected_full_cache
+            if projected_full_cache is None:
+                projected_full_cache = self._project(messages, retain, carry, unknown)
+            return projected_full_cache
+
         if (not provider_overflow
                 and not (select_first and self._continuation_ranges and self._continuation_authoritative)):
             planned_budget = fitter._calculate_budget(token_budget, provider)
+            base_rows = checkpoint_rows if checkpoint_rows is not None else projected_full()
             base_estimate = estimate_pressure(fitter, base_rows)
             cap_allows_base = (
                 (token_budget is None or base_estimate <= token_budget)
@@ -1774,16 +1788,16 @@ class BoundaryContextManager:
                     self._continuation_authoritative = False
                     return result
                 if isinstance(last_error, ContextLengthError) and hasattr(last_error, "context_input_limit"):
-                    checkpoint_proved_over_limit = True
+                    base_proved_over_limit = True
         if checkpoint_rows is not None and not omit_full:
             result = await attempt(
-                full_rows,
+                projected_full(),
                 allow_reduced_output=not select_first,
             )
             if result is not None:
                 return result
             if isinstance(last_error, ContextLengthError) and hasattr(last_error, "context_input_limit"):
-                checkpoint_proved_over_limit = True
+                base_proved_over_limit = True
         required = {i for i, row in enumerate(messages) if any(row is item for item in carry)}
         # Keep live batches, queued receipts, and ambiguous repeated call IDs.
         # Historical unanswered calls already have an explicit no-replay carrier.
@@ -1818,7 +1832,7 @@ class BoundaryContextManager:
         # exchange and the latest tool batch stay verbatim with exact archive pointers.
         if (select_first
                 and not (self._continuation_ranges and self._continuation_authoritative)
-                and (provider_overflow or checkpoint_proved_over_limit or last_error is None)):
+                and (provider_overflow or base_proved_over_limit or last_error is None)):
             older_settled = (declared - active) - latest_results
             if older_settled:
                 tail_start = self.summary[0] if (checkpoint_rows is not None and self.summary) else 0
@@ -1854,7 +1868,7 @@ class BoundaryContextManager:
                 if result is not None:
                     self._continuation_ranges = fixed["selectedRanges"]
                     self._continuation_authoritative = (
-                        self._continuation_authoritative or checkpoint_proved_over_limit
+                        self._continuation_authoritative or base_proved_over_limit
                     )
                     return result
         for allowance in dict.fromkeys((limit, (limit * 3) // 4, limit // 2, limit // 4, 0)):
@@ -1865,7 +1879,7 @@ class BoundaryContextManager:
                 indices = range(len(messages))
                 if select_first and not provider_overflow:
                     result = await attempt(
-                        self._project(messages, retain, carry, unknown),
+                        projected_full(),
                         allow_reduced_output=is_minimum,
                     )
                     if result is not None:
@@ -1882,7 +1896,7 @@ class BoundaryContextManager:
                     self._continuation_ranges = selection["selectedRanges"]
                     self._continuation_authoritative = (
                         self._continuation_authoritative
-                        or checkpoint_proved_over_limit
+                        or base_proved_over_limit
                         or bool(provider_overflow)
                     )
                 return result
@@ -1972,12 +1986,16 @@ class BoundaryContextManager:
 
     async def get_messages_for_request_retaining(self, *, retain_contents, provider=None, token_budget=None, hard_fit=False):
         self._cancel_obsolete_maintenance()
-        if self.config.get("foreground_continuation") and hard_fit:
+
+        def make_hard_fit(budget):
             async def fit(fitter, retain, *, allow_reduced_output=True):
                 return await fitter.get_messages_for_request_retaining(
-                    retain_contents=retain, provider=provider, token_budget=token_budget,
+                    retain_contents=retain, provider=provider, token_budget=budget,
                     hard_fit=True, conservative=True)
-            return await self._fit_ordinary(provider, token_budget, retain_contents, fit)
+            return fit
+
+        if self.config.get("foreground_continuation") and hard_fit:
+            return await self._fit_ordinary(provider, token_budget, retain_contents, make_hard_fit(token_budget))
         overflow_fallback_budget = None
         async with self.lock:
             revision = self.revision
@@ -1995,33 +2013,36 @@ class BoundaryContextManager:
                         token_budget=token_budget, hard_fit=hard_fit)
                 except ContextLengthError as fit_error:
                     limit = getattr(fit_error, "context_input_limit", None)
+                    valid_limit = limit if type(limit) is int and limit > 0 else None
+                    effective_budget = (
+                        min(token_budget, valid_limit)
+                        if type(token_budget) is int and valid_limit is not None
+                        else (valid_limit if valid_limit is not None else token_budget)
+                    )
                     eligible = self._boundary(self.messages, retain_contents, keep_recent=1)
                     checkpointed = self.summary[0] if self.summary else 0
-                    effective_budget = (
-                        min(token_budget, limit)
-                        if type(token_budget) is int and type(limit) is int and limit > 0
-                        else (limit if type(limit) is int and limit > 0 else token_budget)
-                    )
-                    if provider is not None and type(limit) is int and limit > 0 and eligible > checkpointed:
+                    if provider is not None and valid_limit is not None and eligible > checkpointed:
                         fitter, retain = await self._prepare(
                             provider, effective_budget, retain_contents,
                             reason="provider_overflow", portable_offer=offer)
                         summary_state = copy.deepcopy(self._checkpoint_state())
                         try:
+                            # Pass caller token_budget rather than effective_budget so
+                            # fitter._calculate_budget does not double-subtract output
+                            # reserve from provider.request_budget's input_limit_tokens.
                             result = await fitter.get_messages_for_request_retaining(
                                 retain_contents=retain, provider=provider,
                                 token_budget=token_budget, hard_fit=hard_fit)
                         except ContextLengthError as retry_error:
-                            if (self.config.get("foreground_continuation")
-                                    and hasattr(retry_error, "context_input_limit")):
-                                overflow_fallback_budget = effective_budget
-                                result = None
+                            retry_limit = getattr(retry_error, "context_input_limit", None)
+                            valid_retry = retry_limit if type(retry_limit) is int and retry_limit > 0 else valid_limit
+                            fallback = min(token_budget, valid_retry) if type(token_budget) is int and valid_retry is not None else (valid_retry if valid_retry is not None else token_budget)
+                            if self.config.get("foreground_continuation") and fallback is not None:
+                                overflow_fallback_budget = fallback
                             else:
                                 raise
-                    elif (self.config.get("foreground_continuation")
-                            and hasattr(fit_error, "context_input_limit")):
+                    elif self.config.get("foreground_continuation") and valid_limit is not None:
                         overflow_fallback_budget = effective_budget
-                        result = None
                     else:
                         raise
             except asyncio.CancelledError:
@@ -2042,12 +2063,8 @@ class BoundaryContextManager:
                 if getattr(fitter, "_transition_commit", None):
                     fitter._transition_commit()
                 return result
-        async def fit(fitter, retain, *, allow_reduced_output=True):
-            return await fitter.get_messages_for_request_retaining(
-                retain_contents=retain, provider=provider, token_budget=overflow_fallback_budget,
-                hard_fit=True, conservative=True)
         return await self._fit_ordinary(
-            provider, overflow_fallback_budget, retain_contents, fit, reason="provider_overflow")
+            provider, overflow_fallback_budget, retain_contents, make_hard_fit(overflow_fallback_budget), reason="provider_overflow")
 
     async def get_measured_request_view(self, *, provider, retain_contents, count_view, fit_output=None, reason=None):
         # Only the orchestrator that consumed provider-owned rejection feedback
