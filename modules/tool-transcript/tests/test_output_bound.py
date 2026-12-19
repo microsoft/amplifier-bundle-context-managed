@@ -95,6 +95,94 @@ async def test_oversized_turn_tail_is_recoverable_via_message_offset_and_skip_to
 
 
 @pytest.mark.asyncio
+async def test_continuation_hint_re_reads_partially_truncated_message_without_skip():
+    import re
+    messages = [
+        {"role": "user", "content": "A" * 80_000},
+        {"role": "assistant", "content": "START_MSG2_" + ("B" * 30_000) + "_END_MSG2"},
+        {"role": "assistant", "content": "FINAL_MSG3"},
+    ]
+    tool = host_tool(messages)
+    first = await tool.execute({"start_turn": 1, "end_turn": 1})
+    assert first.success
+    assert_bounded(first.output)
+    assert "_END_MSG2" not in first.output
+    assert "Search selects turns" not in first.output
+    match = re.search(r"message_offset=(\d+)", first.output)
+    assert match is not None
+    hinted_offset = int(match.group(1))
+    assert hinted_offset == 2
+
+    follow = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": hinted_offset})
+    assert follow.success
+    assert "START_MSG2_" in follow.output
+    assert "_END_MSG2" in follow.output
+    assert "FINAL_MSG3" in follow.output
+
+
+@pytest.mark.asyncio
+async def test_single_oversized_first_message_discloses_unpageable_and_hints_next():
+    messages = [
+        {"role": "user", "content": "X" * 150_000},
+        {"role": "assistant", "content": "RECOVERABLE_MSG2"},
+    ]
+    tool = host_tool(messages)
+    first = await tool.execute({"start_turn": 1, "end_turn": 1})
+    assert first.success
+    assert_bounded(first.output)
+    assert "alone exceeds" in first.output
+    assert "message_offset=2" in first.output
+
+    follow = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": 2})
+    assert follow.success
+    assert "RECOVERABLE_MSG2" in follow.output
+
+
+@pytest.mark.asyncio
+async def test_notice_reclaim_past_trailing_boundary_points_to_trimmed_message():
+    # Message 1 takes ~99,850 bytes, message 2 starts right before 100K, message 3 overflows;
+    # reclaiming space for the notice trims back into message 1, so the hint must not skip msg 2.
+    messages = [
+        {"role": "user", "content": "U" * 99_850},
+        {"role": "assistant", "content": "MSG2_UNIQUE_BODY"},
+        {"role": "assistant", "content": "Z" * 5_000},
+    ]
+    tool = host_tool(messages)
+    first = await tool.execute({"start_turn": 1, "end_turn": 1})
+    assert first.success
+    assert_bounded(first.output)
+    assert "MSG2_UNIQUE_BODY" not in first.output
+    # Notice reclamation trims into message 1 (first emitted message) -> hints message_offset=2
+    assert "message_offset=2" in first.output
+    follow = await tool.execute({"start_turn": 1, "end_turn": 1, "message_offset": 2})
+    assert follow.success
+    assert "MSG2_UNIQUE_BODY" in follow.output
+
+
+@pytest.mark.asyncio
+async def test_message_offset_applies_only_to_first_turn_and_include_tool_results_hides_tool_excerpts():
+    messages = [
+        {"role": "user", "content": "t1 msg1"},
+        {"role": "assistant", "content": "t1 msg2"},
+        {"role": "user", "content": "t2 msg1"},
+        {"role": "assistant", "content": "t2 msg2"},
+    ]
+    tool = host_tool(messages)
+    res = await tool.execute({"start_turn": 1, "end_turn": 2, "message_offset": 2})
+    assert res.success
+    assert "t1 msg1" not in res.output and "t1 msg2" in res.output
+    assert "t2 msg1" in res.output and "t2 msg2" in res.output
+
+    tool_only_hit = [
+        {"role": "user", "content": "question"},
+        {"role": "tool", "tool_call_id": "tc1", "content": ("a" * 3000) + " SECRET_TOOL_TOKEN"},
+    ]
+    res2 = await host_tool(tool_only_hit).execute({"search": "SECRET_TOOL_TOKEN", "include_tool_results": False})
+    assert res2.success
+    assert res2.output == "No matches found."
+
+
+@pytest.mark.asyncio
 async def test_search_matches_multiblock_content_and_excludes_private_reasoning():
     messages = [
         {"role": "user", "content": [{"type": "text", "text": "Check provider setup"}]},
