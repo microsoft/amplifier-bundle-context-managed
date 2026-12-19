@@ -38,7 +38,7 @@ def settled_results(row):
     return settled
 
 
-def reference_settled_results(messages, indices, eligible, retain, human):
+def reference_settled_results(messages, indices, eligible, retain, human, *, min_chars=0):
     """Reduce only result bodies with an exact settled original in this transcript."""
     from .checkpoint import digest
 
@@ -54,8 +54,9 @@ def reference_settled_results(messages, indices, eligible, retain, human):
         record = (f"Result recorded in saved history at message index {index}, SHA-256 {digest(row)}. "
                   "Its full output was omitted from this request. Read the original result for details. "
                   "Do not execute the tool again to recover its output.")
+        threshold = max(len(record), int(min_chars))
         def shorter(value):
-            return isinstance(value, (dict, list, str)) and len(json.dumps(value, ensure_ascii=False)) > len(record)
+            return isinstance(value, (dict, list, str)) and len(json.dumps(value, ensure_ascii=False)) > threshold
         if row.get("role") == "tool" and row.get("tool_call_id") in known and shorter(body):
             row = {**row, "content": record}
             changed = True

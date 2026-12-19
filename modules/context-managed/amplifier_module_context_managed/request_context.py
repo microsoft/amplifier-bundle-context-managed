@@ -133,8 +133,10 @@ class RequestContext(SimpleContextManager):
         count = conservative_tokens(request) if conservative else self._estimate_tokens(public_messages(view))
         fits, decision = await request_fits(provider, request)
         if decision:
-            count = (max(count, decision["input_tokens"]) if conservative
-                     and decision["measurement_kind"] != "provider_count" else decision["input_tokens"])
+            # Trust a provider's calibrated request_budget() estimate rather than
+            # overriding it with 1 token per UTF-8 byte; conservative_tokens()
+            # remains the hard safety bound when no provider budget exists.
+            count = decision["input_tokens"]
             budget = min(budget, decision["input_limit_tokens"])
         if not fits or count > budget:
             self._oversize(count, budget)
@@ -161,10 +163,8 @@ class RequestContext(SimpleContextManager):
                 outcome = "reduced_output"
             if decision["estimated_input_tokens"] > decision["input_limit_tokens"]:
                 self._oversize(decision["estimated_input_tokens"], decision["input_limit_tokens"])
-        if decision is None or conservative and measurement is None:
+        if decision is None:
             budget = self._calculate_budget(None, provider)
-            if decision is not None:
-                budget = min(budget, decision["input_limit_tokens"])
             if conservative:
                 if not isinstance(attempt["dispatch"], ChatRequest):
                     raise TypeError("Conservative fitting requires the exact ChatRequest dispatch")
@@ -175,6 +175,10 @@ class RequestContext(SimpleContextManager):
                 self._oversize(count, budget)
         else:
             budget = decision["input_limit_tokens"]
+            if measurement is None and self.max_tokens is not None:
+                budget = min(budget, self._calculate_budget(None, provider))
+                if decision["estimated_input_tokens"] > budget:
+                    self._oversize(decision["estimated_input_tokens"], budget)
         return {"base_view": view, "final_attempt": attempt, "outcome": outcome,
                 "measured_before": measurement[0] if measurement else None,
                 "measured_after": measurement[0] if measurement else None,
