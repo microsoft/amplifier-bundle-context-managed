@@ -714,7 +714,7 @@ async def test_attempt_does_not_duplicate_pending_operation_carriers_across_retr
     with pytest.raises(ContextLengthError):
         await ctx.get_measured_request_view(provider=provider, retain_contents=[], count_view=count)
 
-    assert len(seen_op_counts) >= 1
+    assert len(seen_op_counts) >= 2
     assert all(c == 1 for c in seen_op_counts)
 
 
@@ -830,6 +830,109 @@ async def test_non_continuation_mode_does_not_hard_stop_above_bundle_max_tokens_
 
         result = await ctx.get_measured_request_view(provider=provider, retain_contents=[], count_view=count)
         assert result["policy_budget"] == 936_000
+
+
+@pytest.mark.asyncio
+async def test_checkpointed_cold_probe_rejects_permanent_invalid_request_and_unmeasured_fallback():
+    """Astra CM-R3-1 regression:
+    1. A permanent invalid_request count_failure on a checkpointed cold probe must propagate
+       (not be swallowed by the loop RequestMeasurementUnavailable compatibility path).
+    2. A genuine loop measurement-unavailable error on a checkpointed cold probe followed by
+       budget_decision=None must fail closed instead of admitting an unmeasured continuation.
+    """
+    rows = [
+        {"role": "system", "content": "Required instructions"},
+        {"role": "user", "content": "Original goal"},
+        {"role": "assistant", "content": "Done initial"},
+        {"role": "user", "content": "Continue"},
+    ]
+    for idx in range(20):
+        rows.extend(_tool_exchange(f"p-{idx}", "q" * 45_000, assistant_text=f"Step {idx}"))
+    rows.append({"role": "user", "content": "Next step"})
+
+    # Part 1: invalid_request with retryable=False propagates even on checkpointed probe.
+    ctx_perm = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await ctx_perm.set_messages(rows)
+    ctx_perm.summary = (4, "Saved summary")
+    ctx_perm.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+    provider = ColdWarmProvider(real_window=1_000_000, real_output=65_536)
+
+    class InvalidRequestCountError(RuntimeError):
+        def __init__(self):
+            super().__init__("invalid request")
+            self.count_failure = {"category": "invalid_request", "retryable": False}
+
+    async def count_perm(view):
+        raise InvalidRequestCountError()
+
+    with pytest.raises(InvalidRequestCountError):
+        await ctx_perm.get_measured_request_view(provider=provider, retain_contents=[], count_view=count_perm)
+
+    # Part 2: genuine loop invalid_response followed by budget_decision=None fails closed.
+    ctx_unmeas = BoundaryContextManager({
+        "foreground_continuation": True,
+        "compaction_schedule": "after_turn",
+        "compaction_notice_enabled": False,
+    })
+    await ctx_unmeas.set_messages(rows)
+    ctx_unmeas.summary = (4, "Saved summary")
+    ctx_unmeas.summary_identity = {"provider": "gemini", "model": "gemini-4-neon"}
+
+    class LoopUnavailable(RuntimeError):
+        def __init__(self):
+            super().__init__("no usable provider count")
+            self.count_failure = {"category": "invalid_response", "retryable": False}
+
+    first = True
+
+    async def count_loop_then_none(view):
+        nonlocal first
+        if first:
+            first = False
+            raise LoopUnavailable()
+        return {"dispatch": ChatRequest(messages=[Message(**r) for r in view]), "budget_decision": None}
+
+    with pytest.raises(LoopUnavailable):
+        await ctx_unmeas.get_measured_request_view(
+            provider=provider, retain_contents=[], count_view=count_loop_then_none
+        )
+
+
+@pytest.mark.asyncio
+async def test_non_conservative_retaining_path_allows_calibrated_4_bytes_per_token_provider():
+    """Fable N3 regression: on the default non-conservative retaining path (hard_fit=False),
+    a calibrated ~4 bytes/token provider estimating 90,884 against a 95,904 limit on a
+    ~330KB prose prompt must dispatch rather than being falsely rejected by a 3-bytes/token floor.
+    """
+    class CalibratedFourByteProvider:
+        def get_info(self):
+            return {"defaults": {"context_window": 116_000, "max_output_tokens": 16_000}}
+
+        def request_budget(self, request, *, context_estimate=0, **kwargs):
+            raw_bytes = len(request.model_dump_json().encode("utf-8"))
+            est = max(context_estimate, math.ceil(raw_bytes * 0.275))
+            return {
+                "estimated_input_tokens": est,
+                "input_limit_tokens": 95_904,
+                "max_output_tokens": 16_000,
+                "context_token_budget": 95_904,
+                "context_window_tokens": 116_000,
+            }
+
+    ctx = BoundaryContextManager({"compaction_notice_enabled": False})
+    await ctx.set_messages([
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "word " * 66_000},  # ~330 KB -> ~82.5K chars/4, ~90.8K @ 0.275, ~110K @ 1/3
+    ])
+    view = await ctx.get_messages_for_request_retaining(
+        retain_contents=[], provider=CalibratedFourByteProvider(), hard_fit=False
+    )
+    assert len(view) == 2
+
 
 
 

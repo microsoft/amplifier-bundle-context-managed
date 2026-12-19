@@ -34,7 +34,7 @@ def estimate_pressure(fitter, messages):
 
 
 def transient_count_unavailable(error):
-    """Classify count outages, including OpenAI providers and RequestMeasurementUnavailable."""
+    """Classify retryable count outages, including OpenAI TokenCountError."""
     if getattr(error, "context_count_unavailable", False) is True:
         return True
     diagnostic = getattr(error, "count_failure", None)
@@ -48,6 +48,24 @@ def transient_count_unavailable(error):
         return False
     return (isinstance(diagnostic, dict) and diagnostic.get("retryable") is True
             and diagnostic.get("category") in {"timeout", "connection", "rate_limit", "service"})
+
+
+def is_loop_measurement_unavailable(error):
+    """Recognize loop-streaming's RequestMeasurementUnavailable compatibility contract.
+
+    Real loop-streaming raises RequestMeasurementUnavailable with
+    count_failure={'category': 'invalid_response', 'retryable': False} when a
+    provider returns no usable count. Reject unrelated permanent failures such
+    as invalid_request, auth, or configuration errors.
+    """
+    diagnostic = getattr(error, "count_failure", None)
+    if not isinstance(diagnostic, dict):
+        return False
+    return (
+        diagnostic.get("category") == "invalid_response"
+        or (diagnostic.get("kind") == "measurement_unavailable"
+            and diagnostic.get("retryable") is not False)
+    )
 
 
 class RequestMeasurement:

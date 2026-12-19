@@ -21,7 +21,7 @@ from .interrupted import calls as tool_calls, project as project_interrupted, re
 from .working_history import reference_settled_results, select_window, settled_results
 from .checkpoint import digest
 from .prefix_digest import PrefixDigest
-from .measurement import RequestMeasurement, estimate_pressure, measured_limit, supports_native_for, transient_count_unavailable
+from .measurement import RequestMeasurement, estimate_pressure, is_loop_measurement_unavailable, measured_limit, supports_native_for, transient_count_unavailable
 from .summary import (SummaryInputTooLarge, add_usage, public_messages, refresh_provider_metadata, request_fits,
                       summary_parts, summary_config, summary_prompt, summary_request)
 
@@ -1729,13 +1729,18 @@ class BoundaryContextManager:
                 result = await fit(fitter, retain, allow_reduced_output=allow_reduced_output)
             except Exception as error:
                 guard()
+                is_transient = transient_count_unavailable(error)
+                recoverable_probe_miss = (
+                    probe_only
+                    and checkpoint_rows is not None
+                    and is_loop_measurement_unavailable(error)
+                )
                 if not (isinstance(error, ContextLengthError) and hasattr(error, "context_input_limit")
-                        or (select_first or probe_only) and transient_count_unavailable(error)
-                        or (probe_only and checkpoint_rows is not None
-                            and isinstance(getattr(error, "count_failure", None), dict))):
+                        or (select_first or probe_only) and is_transient
+                        or recoverable_probe_miss):
                     raise
-                if probe_only and measurement is not None and transient_count_unavailable(error):
-                    # Ensure a transient count outage on a cold probe activates the
+                if probe_only and measurement is not None and (is_transient or recoverable_probe_miss):
+                    # Ensure a count miss/outage on a cold probe activates the
                     # exact-measurement safeguard for any subsequent candidate.
                     if getattr(measurement, "pressure_error", None) is None:
                         measurement.pressure_error = error

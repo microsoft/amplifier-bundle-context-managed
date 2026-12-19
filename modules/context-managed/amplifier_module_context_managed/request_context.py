@@ -152,7 +152,12 @@ class RequestContext(SimpleContextManager):
             if decision.get("measurement_kind") == "provider_count":
                 count = decision["input_tokens"]
             else:
-                count = max(decision["input_tokens"], calibrated_floor_tokens(request))
+                floor = (
+                    calibrated_floor_tokens(request)
+                    if conservative
+                    else self._estimate_tokens(public_messages(view))
+                )
+                count = max(decision["input_tokens"], floor)
             budget = min(budget, decision["input_limit_tokens"])
         else:
             count = conservative_tokens(request) if conservative else self._estimate_tokens(public_messages(view))
